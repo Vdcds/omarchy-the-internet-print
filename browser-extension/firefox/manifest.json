@@ -1,0 +1,58 @@
+{
+  "manifest_version": 3,
+  "name": "The Internet Print",
+  "short_name": "The Print",
+  "version": "1.0.0",
+  "description": "Bookmark the internet. Print it tomorrow. One-click article clipper for Omarchy.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "the-internet-print@omarchy.local",
+      "strict_min_version": "109.0"
+    }
+  },
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "action": {
+    "default_title": "Add to The Internet Print (Alt+P)",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
+  },
+  "background": {
+    "scripts": [
+      "background.js"
+    ]
+  },
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "contextMenus",
+    "storage",
+    "nativeMessaging",
+    "notifications",
+    "tabs"
+  ],
+  "commands": {
+    "add-current-page": {
+      "suggested_key": {
+        "default": "Alt+P",
+        "mac": "Alt+P"
+      },
+      "description": "Add current article to The Internet Print"
+    },
+    "undo-last-add": {
+      "suggested_key": {
+        "default": "Alt+Shift+U",
+        "mac": "Alt+Shift+U"
+      },
+      "description": "Undo last addition to The Internet Print"
+    }
+  }
+}

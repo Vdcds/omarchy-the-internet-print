@@ -1,0 +1,11 @@
+[Unit]
+Description=The Internet Print — Daily Morning Delivery (08:00)
+
+[Timer]
+OnCalendar=*-*-* 08:00:00
+Persistent=true
+RandomizedDelaySec=60
+Unit=the-internet-print-morning.service
+
+[Install]
+WantedBy=timers.target

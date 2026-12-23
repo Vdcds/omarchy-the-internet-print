@@ -1,0 +1,9 @@
+[Unit]
+Description=The Internet Print — Automatic Morning Edition Delivery
+After=network-online.target graphical-session.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/tip-cli scheduled-delivery
+Environment=PATH=%h/.local/bin:/usr/share/omarchy/bin:/usr/local/bin:/usr/bin:/bin

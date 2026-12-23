@@ -1,0 +1,131 @@
+{
+  "schemaVersion": 1,
+  "id": "vedant.the-internet-print",
+  "name": "The Internet Print",
+  "version": "1.0.0",
+  "author": "Vedant",
+  "license": "MIT",
+  "description": "Bookmark the internet. Print it tomorrow. Collect articles in one click and generate a personalized broadsheet newspaper right from your Omarchy bar.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "The Internet Print",
+    "description": "Personal broadsheet newspaper collector, morning delivery scheduler, and archive in your Omarchy bar.",
+    "category": "Productivity",
+    "aliases": [
+      "internet-print",
+      "newspaper",
+      "print"
+    ],
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "showBarCount": true,
+      "mastheadName": "The Internet Print",
+      "defaultMode": "my_print",
+      "autoDelivery": false,
+      "deliveryTime": "08:00",
+      "targetPages": 6,
+      "maxStories": 6,
+      "size": "A4",
+      "lang": "en",
+      "color": false,
+      "printStyle": "classic"
+    },
+    "schema": [
+      {
+        "key": "showBarCount",
+        "type": "boolean",
+        "label": "Show collected article count in bar",
+        "defaultValue": true
+      },
+      {
+        "key": "mastheadName",
+        "type": "string",
+        "label": "Newspaper masthead name",
+        "defaultValue": "The Internet Print"
+      },
+      {
+        "key": "defaultMode",
+        "type": "enum",
+        "label": "Default newspaper mode",
+        "options": [
+          "my_print",
+          "morning"
+        ],
+        "defaultValue": "my_print"
+      },
+      {
+        "key": "autoDelivery",
+        "type": "boolean",
+        "label": "Automatic morning delivery",
+        "defaultValue": false
+      },
+      {
+        "key": "deliveryTime",
+        "type": "string",
+        "label": "Morning delivery time (HH:MM)",
+        "defaultValue": "08:00"
+      },
+      {
+        "key": "targetPages",
+        "type": "integer",
+        "label": "Target page count",
+        "min": 2,
+        "max": 12,
+        "step": 1,
+        "defaultValue": 6
+      },
+      {
+        "key": "maxStories",
+        "type": "integer",
+        "label": "Maximum stories",
+        "min": 1,
+        "max": 10,
+        "step": 1,
+        "defaultValue": 6
+      },
+      {
+        "key": "size",
+        "type": "enum",
+        "label": "Paper size",
+        "options": [
+          "A4",
+          "Letter"
+        ],
+        "defaultValue": "A4"
+      },
+      {
+        "key": "lang",
+        "type": "enum",
+        "label": "Language",
+        "options": [
+          "en",
+          "hi"
+        ],
+        "defaultValue": "en"
+      },
+      {
+        "key": "color",
+        "type": "boolean",
+        "label": "Color images",
+        "defaultValue": false
+      },
+      {
+        "key": "printStyle",
+        "type": "enum",
+        "label": "Print style",
+        "options": [
+          "classic",
+          "tabloid",
+          "sunday"
+        ],
+        "defaultValue": "classic"
+      }
+    ]
+  }
+}
