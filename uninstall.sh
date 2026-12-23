@@ -65,7 +65,9 @@ while len(out) >= 2 and out[-1].strip() == "" and out[-2].strip() == "":
     out.pop()
 p.write_text("".join(out), encoding="utf-8")
 PY
-  if command -v hyprctl >/dev/null 2>&1; then
+  if command -v omarchy >/dev/null 2>&1; then
+    omarchy restart hyprctl >/dev/null 2>&1 || true
+  elif command -v hyprctl >/dev/null 2>&1; then
     hyprctl reload >/dev/null 2>&1 || true
   fi
 fi
