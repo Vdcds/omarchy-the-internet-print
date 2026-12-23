@@ -62,7 +62,7 @@ Registered safely inside a delimited block in `~/.config/hypr/bindings.lua` only
 
 ## Privacy & Data Handling
 
-- **Local-first**: Collected articles, extracted text, and edition archives live in `~/.local/share/the-internet-print/collection.db`.
+- **Local-first**: Collected articles, extracted text, and edition archives live in `~/.local/share/the-internet-print/collection.db`. The data directory is owner-only (0700). SQLite files and offline HTML use 0600. Opening the collection repairs older permissions.
 - **Zero passive tracking**: Nothing runs in your browser and nothing monitors browsing history. URLs are only read at the exact moment you press `Alt + P` or paste a link.
 - Saving a tab, pasting links, and opening a saved item in the panel make no network requests. **Fetch preview** (CLI `retry-import ID`) sends that one URL to your configured MCP service to retrieve readable text.
 - Manual and scheduled generation send selected URLs and edition preferences to that service (default `https://theinternetprint.site/api/mcp`) and return a shareable edition link. Saved excerpts stay local. Discover sends topic requests without your collection.

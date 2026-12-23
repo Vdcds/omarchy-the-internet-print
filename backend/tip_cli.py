@@ -17,6 +17,7 @@ import re
 import shutil
 import signal
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -211,12 +212,50 @@ def estimate_reading_time(word_count: int, text: str = "") -> int:
     return max(1, round(wc / 225))
 
 
+def private_directory(path: Path) -> None:
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.getuid():
+            raise PermissionError(f"Foreign directory: {path}")
+        if stat.S_IMODE(info.st_mode) != 0o700:
+            os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
+
+
+def owned_file(path: Path) -> os.stat_result | None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+        raise PermissionError(f"Expected a regular file owned by you without other links: {path}")
+    return info
+
+
+def protect_existing_file(path: Path) -> None:
+    # Opening and closing another descriptor for a SQLite file can drop POSIX locks.
+    info = owned_file(path)
+    if info and stat.S_IMODE(info.st_mode) != 0o600:
+        try:
+            os.chmod(path, 0o600, follow_symlinks=False)
+        except FileNotFoundError:
+            # SQLite may remove a journal when another client disconnects.
+            pass
+
+
 def atomic_write_json(path: Path, data: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    private_directory(path.parent)
     fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", suffix=".json", dir=str(path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, ensure_ascii=False, indent=2)
+            fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp_name, path)
@@ -284,8 +323,17 @@ def save_settings(patch: dict[str, Any]) -> dict[str, Any]:
 
 def open_db() -> sqlite3.Connection:
     path = db_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    editions_dir().mkdir(parents=True, exist_ok=True)
+    private_directory(path.parent)
+    private_directory(editions_dir())
+    # Pre-create the main file privately. SQLite derives journal/WAL modes from it.
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    except FileExistsError:
+        protect_existing_file(path)
+    else:
+        os.close(fd)
+    for suffix in ("-wal", "-shm", "-journal"):
+        protect_existing_file(path.with_name(path.name + suffix))
     conn = sqlite3.connect(str(path), timeout=10.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
@@ -346,6 +394,10 @@ def open_db() -> sqlite3.Connection:
         );
         """
     )
+    if not get_meta(conn, "private_editions"):
+        for page in editions_dir().glob("edition-*.html"):
+            protect_existing_file(page)
+        set_meta(conn, "private_editions", "1")
     conn.commit()
     return conn
 
@@ -1461,7 +1513,7 @@ def write_offline_edition_html(
 </body>
 </html>
 """
-    out_path.write_text(doc, encoding="utf-8")
+    atomic_write_text(out_path, doc)
     return str(out_path)
 
 

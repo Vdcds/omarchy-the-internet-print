@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest import mock
 
@@ -75,6 +76,45 @@ class TipBackendTests(unittest.TestCase):
     def tearDown(self):
         self.conn.close()
         self.tmp.cleanup()
+
+    def test_private_sqlite_and_upgrade_under_permissive_umask(self):
+        old = os.umask(0)
+        self.addCleanup(os.umask, old)
+        with mock.patch.dict(os.environ, {"TIP_DATA_DIR": str(Path(self.tmp.name) / "legacy")}):
+            db = tip_cli.db_path()
+            files = [db, Path(str(db) + "-wal"), Path(str(db) + "-shm")]
+            with closing(tip_cli.open_db()) as conn:
+                tip_cli.add_article(conn, url="https://example.com/private")
+                for path in files:
+                    self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                    path.chmod(0o644)
+                db.parent.chmod(0o755)
+                tip_cli.editions_dir().chmod(0o755)
+                reopened = tip_cli.open_db()
+                try:
+                    self.assertEqual(tip_cli.build_state_snapshot(reopened)["totalCount"], 1)
+                    for path in files:
+                        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                    for path in (db.parent, tip_cli.editions_dir()):
+                        self.assertEqual(path.stat().st_mode & 0o777, 0o700)
+                finally:
+                    reopened.close()
+
+    def test_sqlite_symlinks_are_refused(self):
+        target = Path(self.tmp.name) / "unrelated"
+        target.write_text("unchanged")
+        target.chmod(0o644)
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            with self.subTest(suffix=suffix), mock.patch.dict(os.environ, {
+                "TIP_DATA_DIR": str(Path(self.tmp.name) / ("test-db" + suffix))
+            }):
+                db = tip_cli.db_path()
+                db.parent.mkdir()
+                Path(str(db) + suffix).symlink_to(target)
+                with self.assertRaises(PermissionError):
+                    tip_cli.open_db()
+                self.assertEqual(target.stat().st_mode & 0o777, 0o644)
+                self.assertEqual(target.read_text(), "unchanged")
 
     def test_canonical_url_and_duplicate_prevention(self):
         u1 = "https://www.Example.com/blog/post/?utm_source=hn&b=2&a=1#section"
@@ -211,7 +251,7 @@ class TipBackendTests(unittest.TestCase):
             self.assertIn("https://news.example/story-11", remaining)
             self.assertIn("https://news.example/story-12", remaining)
             # Offline HTML cache created
-            self.assertTrue(Path(res1["edition"]["localHtmlPath"]).exists())
+            self.assertEqual(Path(res1["edition"]["localHtmlPath"]).stat().st_mode & 0o777, 0o600)
 
     def test_morning_edition_and_scheduled_dedup(self):
         tip_cli.add_article(self.conn, url="https://blog.example/a", title="Collected A")
