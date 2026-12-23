@@ -357,15 +357,22 @@ Panel {
     }
   }
 
+  property string shortcutWarning: ""
+
   function installShortcutsFromModal() {
     if (installingShortcuts) return
     installingShortcuts = true
     enqueueCli(["install-shortcuts"], function(code, out) {
       root.installingShortcuts = false
-      if (code === 0) {
-        root.showNotice("Hyprland shortcuts installed — press Alt+P on any article!", "ok")
+      var result = {}
+      try { result = JSON.parse(out) } catch (e) {}
+      if (code !== 0 || !result.installed) {
+        root.shortcutWarning = result.error || "Could not install shortcuts. Check bindings.lua."
+      } else if (result.installed.indexOf("ALT + P") === -1) {
+        root.shortcutWarning = "Alt+P is already in use. Your existing binding was kept."
       } else {
-        root.showNotice("Could not install shortcuts automatically. Run ./install.sh instead.", "error")
+        root.shortcutWarning = ""
+        root.showNotice("Hyprland shortcuts installed — press Alt+P on any article!", "ok")
       }
     })
   }
@@ -493,14 +500,18 @@ Panel {
   }
 
   function saveSettingsPatch(patch, closeOverlay) {
-    enqueueCli(["settings-set", "--json", JSON.stringify(patch)], function(code) {
+    enqueueCli(["settings-set", "--json", JSON.stringify(patch)], function(code, out) {
       if (code === 0) {
+        settingsView.saveError = ""
         if (closeOverlay !== false) {
           root.activeOverlay = ""
           root.showNotice("Preferences saved.", "ok")
         }
       } else {
-        root.showNotice("Could not save preferences.", "error")
+        var msg = "Could not save preferences."
+        try { msg = JSON.parse(out).error || msg } catch (e) {}
+        if (root.activeOverlay === "settings") settingsView.saveError = msg
+        else root.showNotice(msg, "error")
       }
     })
   }
@@ -1852,6 +1863,7 @@ Panel {
         serifFamily: root.serifFamily
         shortcutsInstalled: root.shortcutsInstalled
         installingShortcuts: root.installingShortcuts
+        warning: root.shortcutWarning
         isFirstRun: !root.onboardingComplete
         onInstallShortcutsRequested: root.installShortcutsFromModal()
         onFinishRequested: root.completeOnboarding()

@@ -67,6 +67,12 @@ Registered safely inside a delimited block in `~/.config/hypr/bindings.lua` only
 - Saving a tab, pasting links, and opening a saved item in the panel make no network requests. **Fetch preview** (CLI `retry-import ID`) sends that one URL to your configured MCP service to retrieve readable text.
 - Manual and scheduled generation send selected URLs and edition preferences to that service (default `https://theinternetprint.site/api/mcp`) and return a shareable edition link. Saved excerpts stay local. Discover sends topic requests without your collection.
 
+## Local safeguards
+
+- MCP requests accept at most 4 MiB and reject redirects. Set the endpoint to the final API URL. Generation has a 75-second network deadline and a 90-second panel watchdog. Check Archive before retrying a timeout.
+- The installer and Reader’s Guide refuse symlinked configuration destinations, including parent directories. They preserve existing keybindings and stop if the file changes during an update. If you manage bindings through symlinks, use `./install.sh --skip-shortcuts` and configure your shortcuts manually.
+- Morning delivery starts only after systemd confirms that the timer is enabled and active. If a schedule change fails, local delivery stays paused even if the old timer still fires. Open Preferences, check the delivery switch and time, and save to retry.
+
 ## Removal
 
 If installed via `omarchy plugin add`:

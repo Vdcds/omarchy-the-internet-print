@@ -17,6 +17,7 @@ Item {
   property string mastheadFamily: "serif"
   property string serifFamily: "Georgia"
   property bool shortcutsInstalled: false
+  property string warning: ""
   property bool installingShortcuts: false
   property bool isFirstRun: true
 
@@ -218,9 +219,9 @@ Item {
         anchors.right: installBtn.visible ? installBtn.left : parent.right
         anchors.rightMargin: Style.space(8)
         anchors.verticalCenter: parent.verticalCenter
-        text: root.shortcutsInstalled
+        text: root.warning || (root.shortcutsInstalled
           ? "✓ Hyprland shortcuts active (~/.config/hypr/bindings.lua)"
-          : "Enable universal Alt+P & Hyprland shortcuts now?"
+          : "Enable universal Alt+P & Hyprland shortcuts now?")
         textFormat: Text.PlainText
         elide: Text.ElideRight
         color: root.shortcutsInstalled ? root.dim : root.foreground

@@ -7,6 +7,7 @@ import qs.Ui
 Item {
   id: root
 
+  property string saveError: ""
   property var settings: ({})
   property color foreground: Commons.Color.foreground
   property color background: Commons.Color.popups.background
@@ -43,6 +44,7 @@ Item {
 
   function loadFromSettings(s) {
     var src = s || {}
+    saveError = src.timerSyncPending ? "Delivery is paused. Check the schedule and save to retry." : ""
     mastheadField.text = String(src.mastheadName || "The Internet Print")
     deliveryTimeField.text = String(src.deliveryTime || "08:00")
     customTopicsField.text = Array.isArray(src.customTopics) ? src.customTopics.join(", ") : ""
@@ -249,9 +251,20 @@ Item {
 
     Rectangle { width: parent.width; height: 1; color: root.ruleColor }
 
+    Text {
+      visible: root.saveError !== ""
+      width: parent.width
+      text: root.saveError
+      textFormat: Text.PlainText
+      wrapMode: Text.WrapAnywhere
+      color: root.foreground
+      font.family: root.uiFont
+      font.pixelSize: Style.font.caption
+    }
+
     Flickable {
       width: parent.width
-      height: Math.max(Style.space(260), parent.height - Style.space(44))
+      height: Math.max(Style.space(260), parent.height - y)
       contentWidth: width
       contentHeight: formCol.implicitHeight
       clip: true

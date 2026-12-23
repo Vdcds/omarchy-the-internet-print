@@ -14,13 +14,13 @@ import html
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import sqlite3
 import stat
 import subprocess
 import sys
-import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -28,6 +28,8 @@ import urllib.request
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
+
+from local_files import atomic_replace, configuration_lock, ensure_directory, owned_file, revision
 
 APP_SLUG = "the-internet-print"
 PLUGIN_ID = "vedant.the-internet-print"
@@ -212,29 +214,6 @@ def estimate_reading_time(word_count: int, text: str = "") -> int:
     return max(1, round(wc / 225))
 
 
-def private_directory(path: Path) -> None:
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        info = os.fstat(fd)
-        if info.st_uid != os.getuid():
-            raise PermissionError(f"Foreign directory: {path}")
-        if stat.S_IMODE(info.st_mode) != 0o700:
-            os.fchmod(fd, 0o700)
-    finally:
-        os.close(fd)
-
-
-def owned_file(path: Path) -> os.stat_result | None:
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        return None
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
-        raise PermissionError(f"Expected a regular file owned by you without other links: {path}")
-    return info
-
-
 def protect_existing_file(path: Path) -> None:
     # Opening and closing another descriptor for a SQLite file can drop POSIX locks.
     info = owned_file(path)
@@ -246,37 +225,31 @@ def protect_existing_file(path: Path) -> None:
             pass
 
 
-def atomic_write_json(path: Path, data: Any) -> None:
-    atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2))
+def atomic_write_json(path: Path, data: Any, *, expected=...) -> None:
+    ensure_directory(path.parent, private=True)
+    atomic_replace(path, json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8"), expected=expected)
 
 
 def atomic_write_text(path: Path, text: str) -> None:
-    private_directory(path.parent)
-    fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", suffix=".json", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_name, path)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+    ensure_directory(path.parent, private=True)
+    atomic_replace(path, text.encode("utf-8"))
 
 
 def load_settings() -> dict[str, Any]:
     settings = dict(DEFAULT_SETTINGS)
     cfg = config_path()
-    if cfg.exists():
+    if owned_file(cfg):
         try:
             loaded = json.loads(cfg.read_text(encoding="utf-8"))
             if isinstance(loaded, dict):
                 settings.update(loaded)
         except Exception:
             pass
+    return normalize_settings(settings)
+
+
+def normalize_settings(settings: dict[str, Any]) -> dict[str, Any]:
+    settings["autoDelivery"] = settings.get("autoDelivery") is True
     # Normalize types defensively
     settings["targetPages"] = max(2, min(12, int(settings.get("targetPages") or 6)))
     settings["maxStories"] = max(1, min(10, int(settings.get("maxStories") or 6)))
@@ -297,7 +270,7 @@ def load_settings() -> dict[str, Any]:
     if not isinstance(settings.get("customSubreddits"), list):
         settings["customSubreddits"] = []
     delivery = str(settings.get("deliveryTime") or "08:00").strip()
-    if not re.match(r"^([01]\d|2[0-3]):[0-5]\d$", delivery):
+    if not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", delivery):
         delivery = "08:00"
     settings["deliveryTime"] = delivery
     endpoint = str(settings.get("endpoint") or DEFAULT_ENDPOINT).strip()
@@ -310,21 +283,26 @@ def load_settings() -> dict[str, Any]:
 
 
 def save_settings(patch: dict[str, Any]) -> dict[str, Any]:
-    current = load_settings()
-    for key, val in patch.items():
-        if key in DEFAULT_SETTINGS:
-            current[key] = val
-    # Re-validate via save+load normalization
-    atomic_write_json(config_path(), current)
-    normalized = load_settings()
-    atomic_write_json(config_path(), normalized)
-    return normalized
+    with configuration_lock(xdg_config_dir()):
+        cfg = config_path()
+        initial = revision(cfg)
+        current = load_settings()
+        updated = normalize_settings({**current, **{k: v for k, v in patch.items() if k in DEFAULT_SETTINGS}})
+        schedule_changed = current["autoDelivery"] != updated["autoDelivery"] or (
+            updated["autoDelivery"] and current["deliveryTime"] != updated["deliveryTime"]
+        )
+        retry = current.get("timerSyncPending") and "autoDelivery" in patch
+        if schedule_changed or retry:
+            commit_schedule(current, updated, initial)
+        else:
+            atomic_write_json(cfg, updated, expected=initial)
+        return updated
 
 
 def open_db() -> sqlite3.Connection:
     path = db_path()
-    private_directory(path.parent)
-    private_directory(editions_dir())
+    ensure_directory(path.parent, private=True)
+    ensure_directory(editions_dir(), private=True)
     # Pre-create the main file privately. SQLite derives journal/WAL modes from it.
     try:
         fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
@@ -568,47 +546,68 @@ def bindings_lua_path() -> Path:
     return Path(base) / "hypr" / "bindings.lua"
 
 
+MARKER_START = "-- >>> omarchy-the-internet-print >>>"
+MARKER_END = "-- <<< omarchy-the-internet-print <<<"
+
+
 def are_shortcuts_installed() -> bool:
-    p = bindings_lua_path()
-    if not p.exists():
-        return False
+    path = bindings_lua_path()
     try:
-        text = p.read_text(encoding="utf-8", errors="replace")
-        return "-- >>> omarchy-the-internet-print >>>" in text and '"ALT + P"' in text
-    except Exception:
+        if not owned_file(path):
+            return False
+        block = path.read_text(encoding="utf-8").partition(MARKER_START)[2].partition(MARKER_END)[0]
+        return '"ALT + P"' in block
+    except (OSError, UnicodeError):
         return False
 
 
-def install_shortcuts_native() -> dict[str, Any]:
-    """Install ~/.local/bin/tip-cli wrapper and register conflict-free Hyprland shortcuts."""
-    bin_dir = Path.home() / ".local" / "bin"
-    bin_dir.mkdir(parents=True, exist_ok=True)
-    cli_wrapper = bin_dir / "tip-cli"
-    script_path = Path(__file__).resolve()
-    cli_wrapper.write_text(f'#!/usr/bin/env bash\nexec python3 "{script_path}" "$@"\n', encoding="utf-8")
-    os.chmod(cli_wrapper, 0o755)
+def install_wrapper() -> Path:
+    path = Path.home() / ".local" / "bin" / "tip-cli"
+    script = shlex.quote(str(Path(__file__).resolve()))
+    atomic_replace(path, f'#!/usr/bin/env bash\nexec python3 {script} "$@"\n'.encode(), 0o700)
+    return path
 
-    bindings_file = bindings_lua_path()
-    if not bindings_file.exists():
-        return {"status": "no_bindings_file", "path": str(bindings_file), "installed": []}
 
-    marker_start = "-- >>> omarchy-the-internet-print >>>"
-    marker_end = "-- <<< omarchy-the-internet-print <<<"
-    lines = bindings_file.read_text(encoding="utf-8").splitlines(keepends=True)
-    cleaned: list[str] = []
-    skip = False
-    for line in lines:
-        if line.strip() == marker_start:
-            skip = True
-            continue
-        if line.strip() == marker_end:
-            skip = False
-            continue
-        if not skip:
-            cleaned.append(line)
-    while len(cleaned) >= 2 and cleaned[-1].strip() == "" and cleaned[-2].strip() == "":
-        cleaned.pop()
+def install_shortcuts_native(*, remove: bool = False) -> dict[str, Any]:
+    with configuration_lock(xdg_config_dir()):
+        path = bindings_lua_path()
+        if remove and not path.parent.exists():
+            return {"status": "absent"}
+        ensure_directory(path.parent)
+        initial = revision(path)
+        if initial is None:
+            if remove:
+                return {"status": "absent"}
+            raise FileNotFoundError(f"No Hyprland bindings file at {path}")
+        original = path.read_bytes().decode("utf-8")
+        lines = original.splitlines(keepends=True)
+        starts = [i for i, line in enumerate(lines) if line.strip() == MARKER_START]
+        ends = [i for i, line in enumerate(lines) if line.strip() == MARKER_END]
+        if starts or ends:
+            if len(starts) != 1 or len(ends) != 1 or starts[0] >= ends[0]:
+                raise ValueError("Incomplete or duplicate Print shortcut block. Check bindings.lua.")
+            del lines[starts[0]:ends[0] + 1]
+        elif remove:
+            return {"status": "absent"}
+        text = "".join(lines)
+        result = {"status": "removed"}
+        if not remove:
+            wrapper = install_wrapper()
+            block, added, skipped = shortcut_block(shlex.quote(str(wrapper)), text)
+            if text and not text.endswith("\n"):
+                text += "\n"
+            text += block
+            result = {"status": "ok", "installed": added, "skipped": skipped, "cliPath": str(wrapper)}
+        if text != original:
+            mode = stat.S_IMODE(path.lstat().st_mode) & 0o755
+            atomic_replace(path, text.encode("utf-8"), mode, expected=initial)
+            if not os.environ.get("TIP_SKIP_HYPRCTL"):
+                cmd = ["omarchy", "restart", "hyprctl"] if shutil.which("omarchy") else ["hyprctl", "reload"]
+                subprocess.run(cmd, check=True, capture_output=True, timeout=10)
+        return result
 
+
+def shortcut_block(cli_wrapper: str, existing_text: str) -> tuple[str, list[str], list[str]]:
     existing_keys = ""
     if shutil.which("omarchy"):
         try:
@@ -628,12 +627,13 @@ def install_shortcuts_native() -> dict[str, Any]:
         ("SUPER + SHIFT + CTRL + P", r"^SUPER SHIFT CTRL \+ P\s", "Generate new newspaper", f"{cli_wrapper} generate --notify"),
     ]
 
-    block = [marker_start + "\n"]
+    block = [MARKER_START + "\n"]
     added_combos: list[str] = []
     skipped_combos: list[str] = []
     for combo, pattern, label, cmd in desired:
         # Don't conflict against our own previous lines in existing_keys if they're already ours
-        conflict = False
+        conflict = bool(re.search(r"""(?:o|hl)\.(?:re)?bind\(\s*["']""" + re.escape(combo) + r"""["']""",
+                                  existing_text, re.I))
         for row in existing_keys.splitlines():
             if re.search(pattern, row, re.I) and label.lower() not in row.lower():
                 conflict = True
@@ -641,27 +641,10 @@ def install_shortcuts_native() -> dict[str, Any]:
         if conflict:
             skipped_combos.append(combo)
         else:
-            block.append(f'o.bind("{combo}", "{label}", "{cmd}")\n')
+            block.append(f'o.bind("{combo}", "{label}", {json.dumps(cmd, ensure_ascii=False)})\n')
             added_combos.append(combo)
-    block.append(marker_end + "\n")
-
-    prefix = "".join(cleaned)
-    if prefix and not prefix.endswith("\n"):
-        prefix += "\n"
-    bindings_file.write_text(prefix + "\n" + "".join(block), encoding="utf-8")
-
-    if not os.environ.get("TIP_SKIP_HYPRCTL"):
-        if shutil.which("omarchy"):
-            subprocess.run(["omarchy", "restart", "hyprctl"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-        elif shutil.which("hyprctl"):
-            subprocess.run(["hyprctl", "reload"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-
-    return {
-        "status": "ok",
-        "installed": added_combos,
-        "skipped": skipped_combos,
-        "cliPath": str(cli_wrapper),
-    }
+    block.append(MARKER_END + "\n")
+    return "".join(block), added_combos, skipped_combos
 
 
 def derive_site_url(endpoint: str) -> str:
@@ -1873,16 +1856,34 @@ def open_edition(conn: sqlite3.Connection, edition_id: int | None = None, notify
 # ----------------------------------------------------------- Systemd Morning Timer
 
 
-def sync_systemd_timer(settings: dict[str, Any] | None = None) -> dict[str, Any]:
-    settings = settings or load_settings()
-    systemd_dir = Path.home() / ".config" / "systemd" / "user"
-    systemd_dir.mkdir(parents=True, exist_ok=True)
-    service_path = systemd_dir / "the-internet-print-morning.service"
-    timer_path = systemd_dir / "the-internet-print-morning.timer"
+def timer_path() -> Path:
+    base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    return base / "systemd/user/the-internet-print-morning.timer"
 
-    cli = self_cli_command()
+
+def systemctl(*args: str) -> str:
+    if os.environ.get("TIP_SKIP_SYSTEMCTL"):
+        raise RuntimeError("Timer changes were skipped. Delivery is not confirmed.")
+    try:
+        result = subprocess.run(["systemctl", "--user", *args], check=True, capture_output=True, text=True, timeout=12)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(f"systemctl {args[0]} failed. Check your user session and retry.") from exc
+    return result.stdout
+
+
+def apply_timer(settings: dict[str, Any]) -> dict[str, Any]:
+    timer = timer_path()
+    ensure_directory(timer.parent)
+    service = timer.with_suffix(".service")
+    previous_service, previous_timer = revision(service), revision(timer)
+    script = str(Path(__file__).resolve()).replace("%", "%%").replace("$", "$$")
+    if any(c in script for c in "\r\n"):
+        raise ValueError("Invalid installation path.")
+    cli = "/usr/bin/python3 " + json.dumps(script, ensure_ascii=False)
     hour_min = settings["deliveryTime"]
-    enabled = bool(settings.get("autoDelivery", False))
+    if not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", hour_min):
+        raise ValueError("Invalid delivery time.")
+    enabled = settings["autoDelivery"] is True
 
     service_content = f"""[Unit]
 Description=The Internet Print — Automatic Morning Edition Delivery
@@ -1908,31 +1909,63 @@ Unit=the-internet-print-morning.service
 WantedBy=timers.target
 """
 
-    service_path.write_text(service_content, encoding="utf-8")
-    timer_path.write_text(timer_content, encoding="utf-8")
-
-    systemctl_ok = False
-    if shutil.which("systemctl") and not os.environ.get("TIP_SKIP_SYSTEMCTL"):
-        try:
-            subprocess.run(["systemctl", "--user", "daemon-reload"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            action = "enable" if enabled else "disable"
-            subprocess.run(
-                ["systemctl", "--user", action, "--now", "the-internet-print-morning.timer"],
-                check=False,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            systemctl_ok = True
-        except Exception:
-            pass
-
-    return {
-        "enabled": enabled,
-        "deliveryTime": hour_min,
-        "servicePath": str(service_path),
-        "timerPath": str(timer_path),
-        "systemctlApplied": systemctl_ok,
+    atomic_replace(service, service_content.encode(), expected=previous_service)
+    atomic_replace(timer, timer_content.encode(), expected=previous_timer)
+    systemctl("daemon-reload")
+    if enabled:
+        systemctl("enable", timer.name)
+        systemctl("restart", timer.name)  # Also reschedule an already active timer.
+    else:
+        systemctl("disable", "--now", timer.name)
+    state = systemctl("show", timer.name, "-p", "UnitFileState", "-p", "ActiveState").splitlines()
+    expected = {"UnitFileState=enabled", "ActiveState=active"} if enabled else {
+        "UnitFileState=disabled", "ActiveState=inactive"
     }
+    if not expected.issubset(state):
+        raise RuntimeError("Could not verify the morning timer state. Check systemd and retry.")
+    return {
+        "enabled": enabled, "deliveryTime": hour_min, "servicePath": str(service),
+        "timerPath": str(timer), "systemctlApplied": True,
+    }
+
+
+def commit_schedule(current: dict, updated: dict, initial) -> dict[str, Any]:
+    # Caller holds the configuration lock. A crash or failed disable must never
+    # leave a stale timer authorized to submit URLs. Save retries a failed change.
+    cfg = config_path()
+    pending = {**current, "autoDelivery": False, "timerSyncPending": True}
+    atomic_write_json(cfg, pending, expected=initial)
+    before_sync = revision(cfg)
+    result = apply_timer(updated)
+    updated.pop("timerSyncPending", None)
+    atomic_write_json(cfg, updated, expected=before_sync)
+    return result
+
+
+def sync_systemd_timer() -> dict[str, Any]:
+    with configuration_lock(xdg_config_dir()):
+        initial = revision(config_path())
+        settings = load_settings()
+        return commit_schedule(settings, settings, initial)
+
+
+def remove_timer() -> None:
+    with configuration_lock(xdg_config_dir()):
+        timer = timer_path()
+        service = timer.with_suffix(".service")
+        if not timer.parent.exists():
+            return
+        ensure_directory(timer.parent)
+        has_timer, has_service = owned_file(timer), owned_file(service)
+        if not (has_timer or has_service):
+            return
+        if has_timer:
+            systemctl("disable", "--now", timer.name)
+        if has_service:
+            systemctl("stop", service.name)
+        timer.unlink(missing_ok=True)
+        service.unlink(missing_ok=True)
+        systemctl("daemon-reload")
 
 
 # ----------------------------------------------------------- CLI Dispatch
@@ -2033,6 +2066,9 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("sync-timer")
     sub.add_parser("install-shortcuts")
+    sub.add_parser("remove-shortcuts")
+    sub.add_parser("install-wrapper")
+    sub.add_parser("remove-timer")
 
     args = parser.parse_args(argv)
     conn = open_db()
@@ -2225,7 +2261,9 @@ def main(argv: list[str] | None = None) -> int:
             return 0 if res.get("status") in ("ok", "already_generated") else 1
 
         if args.cmd == "scheduled-delivery":
-            settings = load_settings()
+            # A persistent timer may fire during enable. Wait for the verified decision.
+            with configuration_lock(xdg_config_dir()):
+                settings = load_settings()
             if not args.force and not settings.get("autoDelivery", False):
                 print(json.dumps({"status": "disabled"}))
                 return 0
@@ -2283,25 +2321,43 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "settings-set":
             raw = sys.stdin.read() if args.json_stdin else args.json_str
             patch = json.loads(raw or "{}")
-            old = load_settings()
             updated = save_settings(patch)
-            if old.get("autoDelivery") != updated.get("autoDelivery") or old.get("deliveryTime") != updated.get("deliveryTime"):
-                sync_systemd_timer(updated)
             write_state_snapshot(conn)
             print(json.dumps(updated, ensure_ascii=False))
             return 0
 
         if args.cmd == "sync-timer":
             res = sync_systemd_timer()
-            print(json.dumps(res, ensure_ascii=False))
-            return 0
-
-        if args.cmd == "install-shortcuts":
-            res = install_shortcuts_native()
             write_state_snapshot(conn)
             print(json.dumps(res, ensure_ascii=False))
             return 0
 
+        if args.cmd == "install-wrapper":
+            with configuration_lock(xdg_config_dir()):
+                install_wrapper()
+            return 0
+
+        if args.cmd == "remove-timer":
+            remove_timer()
+            return 0
+
+        if args.cmd in ("install-shortcuts", "remove-shortcuts"):
+            res = install_shortcuts_native(remove=args.cmd == "remove-shortcuts")
+            write_state_snapshot(conn)
+            print(json.dumps(res, ensure_ascii=False))
+            return 0
+
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        error = {"status": "error", "error": str(exc)[:300]}
+        if args.cmd in ("settings-set", "sync-timer"):
+            try:
+                snap = write_state_snapshot(conn)
+                if snap["settings"].get("timerSyncPending"):
+                    error.update(systemctlApplied=False, error="Delivery is paused. " + error["error"])
+            except (OSError, ValueError, RuntimeError):
+                pass  # Report the original error even if the snapshot path is unsafe.
+        print(json.dumps(error))
+        return 1
     finally:
         conn.close()
     return 0

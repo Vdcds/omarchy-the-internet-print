@@ -4,15 +4,18 @@
 from __future__ import annotations
 
 import http.server
+import io
 import json
 import os
 import socketserver
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
-from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -395,8 +398,137 @@ class TipBackendTests(unittest.TestCase):
 
         # 3. Verify install.sh registers universal ALT + P binding
         install_text = (REPO_ROOT / "install.sh").read_text()
-        self.assertIn('"ALT + P"', install_text)
-        self.assertIn("clip-universal --notify", install_text)
+        self.assertIn('"$BIN_DIR/tip-cli" install-shortcuts', install_text)
+
+    def test_redirected_writes_refused(self):
+        victim = Path(self.tmp.name) / "victim"
+        victim.write_text("original")
+        bindings = tip_cli.bindings_lua_path()
+        wrapper = Path.home() / ".local/bin/tip-cli"
+        timer = tip_cli.timer_path()
+        bindings.parent.mkdir(parents=True)
+        bindings.write_text("-- user settings")
+        for target, action in [(wrapper, tip_cli.install_shortcuts_native),
+                               (bindings, tip_cli.install_shortcuts_native),
+                               (timer, tip_cli.sync_systemd_timer),
+                               (timer.with_suffix(".service"), tip_cli.sync_systemd_timer),
+                               (tip_cli.config_path(), lambda: tip_cli.save_settings({"color": True}))]:
+            with self.subTest(target=target):
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.unlink(missing_ok=True)
+                target.symlink_to(victim)
+                with self.assertRaises(PermissionError):
+                    action()
+                self.assertTrue(target.is_symlink())
+                self.assertEqual(victim.read_text(), "original")
+                target.unlink()
+        self.assertFalse(timer.with_suffix(".service").exists())
+        timer.parent.rmdir()
+        timer.parent.symlink_to(victim.parent, target_is_directory=True)
+        with self.assertRaises(PermissionError):
+            tip_cli.sync_systemd_timer()
+        self.assertFalse((victim.parent / timer.name).exists())
+
+    def test_interrupted_and_competing_shortcut_updates(self):
+        path = tip_cli.bindings_lua_path()
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"-- original\r\n")
+        path.chmod(0o600)
+        with mock.patch.object(tip_cli, "install_wrapper", return_value=Path("/tmp/tip-cli")), \
+             mock.patch("shutil.which", return_value=None), mock.patch("os.replace", side_effect=OSError("disk error")):
+            with self.assertRaises(OSError):
+                tip_cli.install_shortcuts_native()
+        self.assertEqual(path.read_bytes(), b"-- original\r\n")
+        self.assertFalse(list(path.parent.glob(".tip-*")))
+
+        def edited(*args):
+            path.write_text("-- external edit\n")
+            return "block", [], []
+
+        with mock.patch.object(tip_cli, "shortcut_block", side_effect=edited):
+            with self.assertRaisesRegex(RuntimeError, "changed during update"):
+                tip_cli.install_shortcuts_native()
+        self.assertEqual(path.read_text(), "-- external edit\n")
+        with mock.patch("shutil.which", return_value=None), ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(lambda _: tip_cli.install_shortcuts_native(), range(8)))
+        self.assertEqual(path.read_text().count(tip_cli.MARKER_START), 1)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        tip_cli.install_shortcuts_native(remove=True)
+        self.assertEqual(path.read_text(), "-- external edit\n")
+        damaged = "-- existing\n" + tip_cli.MARKER_START + "\n-- keep me\n"
+        path.write_text(damaged)
+        with self.assertRaises(ValueError):
+            tip_cli.install_shortcuts_native()
+        self.assertEqual(path.read_text(), damaged)
+
+    def test_concurrent_settings_merge(self):
+        patches = [{"color": True}, {"targetPages": 9}, {"lang": "hi"}, {"mastheadName": "Daily"}]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(tip_cli.save_settings, patches))
+        for patch in patches:
+            self.assertLessEqual(patch.items(), tip_cli.load_settings().items())
+
+    def test_timer_failure_revokes_delivery_and_reports_error(self):
+        os.environ.pop("TIP_SKIP_SYSTEMCTL", None)
+        for failure in ("daemon-reload", "enable", "restart", "disable", "show", "wrong-state"):
+            with self.subTest(failure=failure):
+                enabling = failure != "disable"
+                tip_cli.atomic_write_json(tip_cli.config_path(), {**tip_cli.DEFAULT_SETTINGS, "autoDelivery": not enabling})
+
+                def run(cmd, **kwargs):
+                    self.assertTrue(kwargs["check"])
+                    self.assertGreater(kwargs["timeout"], 0)
+                    if cmd[2] == failure:
+                        raise subprocess.CalledProcessError(1, cmd)
+                    return subprocess.CompletedProcess(cmd, 0, stdout="ActiveState=inactive\nUnitFileState=disabled\n")
+
+                out = io.StringIO()
+                with mock.patch("subprocess.run", side_effect=run), redirect_stdout(out):
+                    code = tip_cli.main(["settings-set", "--json", json.dumps({"autoDelivery": enabling})])
+                self.assertEqual(code, 1)
+                self.assertFalse(json.loads(out.getvalue())["systemctlApplied"])
+                self.assertFalse(tip_cli.load_settings()["autoDelivery"])
+                self.assertFalse(json.loads(tip_cli.state_path().read_text())["settings"]["autoDelivery"])
+                with mock.patch.object(tip_cli, "generate_newspaper") as build, redirect_stdout(io.StringIO()):
+                    self.assertEqual(tip_cli.main(["scheduled-delivery"]), 0)
+                    build.assert_not_called()
+
+    def test_timer_enable_reschedule_and_verified_disable(self):
+        os.environ.pop("TIP_SKIP_SYSTEMCTL", None)
+        with mock.patch("subprocess.run") as run:
+            run.return_value.stdout = "UnitFileState=enabled\nActiveState=active\n"
+            tip_cli.save_settings({"autoDelivery": True})
+            tip_cli.save_settings({"deliveryTime": "09:45"})
+            timer = tip_cli.timer_path()
+            self.assertIn("09:45:00", timer.read_text())
+            self.assertTrue(tip_cli.load_settings()["autoDelivery"])
+            self.assertEqual([c.args[0][2] for c in run.call_args_list].count("restart"), 2)
+            run.return_value.stdout = "UnitFileState=disabled\nActiveState=inactive\n"
+            tip_cli.save_settings({"autoDelivery": False})
+            self.assertFalse(tip_cli.load_settings()["autoDelivery"])
+            self.assertIn(["systemctl", "--user", "disable", "--now", timer.name], [c.args[0] for c in run.call_args_list])
+            self.assertTrue(tip_cli.sync_systemd_timer()["systemctlApplied"])
+
+    def test_source_install_reinstall_uninstall_under_temporary_home(self):
+        # Use inert stand-ins for desktop tools. No command may modify the real desktop.
+        tools = Path(self.tmp.name) / "tools"
+        tools.mkdir()
+        for tool in ("omarchy", "hyprctl", "systemctl"):
+            (tools / tool).symlink_to("/usr/bin/true")
+        bindings = tip_cli.bindings_lua_path()
+        bindings.parent.mkdir(parents=True)
+        bindings.write_text('-- original\no.bind("ALT + P", "Already mine", "example")\n')
+        original = bindings.read_bytes()
+        tip_cli.add_article(self.conn, url="https://example.com/preserved")
+        env = {**os.environ, "PATH": f"{tools}:/usr/bin"}
+        for script in ("install.sh", "install.sh", "uninstall.sh"):
+            proc = subprocess.run([str(REPO_ROOT / script)], env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            if script == "install.sh":
+                self.assertEqual(bindings.read_text().count(tip_cli.MARKER_START), 1)
+                self.assertEqual(bindings.read_text().count('"ALT + P"'), 1)
+        self.assertEqual(bindings.read_bytes(), original)
+        self.assertEqual(tip_cli.build_state_snapshot(self.conn)["totalCount"], 1)
 
     def test_onboarding_default_and_shortcut_installer(self):
         snap = tip_cli.build_state_snapshot(self.conn)
@@ -419,6 +551,7 @@ class TipBackendTests(unittest.TestCase):
             content = bindings.read_text(encoding="utf-8")
             self.assertIn('o.bind("SUPER + Q"', content)
             self.assertIn('o.bind("ALT + P"', content)
+            self.assertIn("clip-universal --notify", content)
 
 
 if __name__ == "__main__":
