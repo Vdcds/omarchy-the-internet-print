@@ -69,7 +69,9 @@ Panel {
 
   // UI view state
   property string activeTab: "my_print" // "my_print" | "morning" | "discover" | "archive"
-  property string activeOverlay: ""     // "" | "preview" | "settings"
+  property string activeOverlay: ""     // "" | "preview" | "settings" | "onboarding"
+  property bool onboardingChecked: false
+  property bool installingShortcuts: false
   property var previewArticle: null
   property bool showPasteBox: false
   property int selectedBatch: 1
@@ -98,7 +100,9 @@ Panel {
   readonly property var editions: stateData.editions || []
   readonly property var latestEdition: stateData.latestEdition || null
   readonly property bool hasUnreadEdition: stateData.hasUnreadEdition === true
+  readonly property bool shortcutsInstalled: stateData.shortcutsInstalled === true
   readonly property var prefs: stateData.settings || ({})
+  readonly property bool onboardingComplete: prefs.onboardingComplete === true
   readonly property bool showBarCount: prefs.showBarCount !== undefined ? Boolean(prefs.showBarCount) : Boolean(root.setting("showBarCount", true))
   readonly property string mastheadTitle: {
     var name = String(prefs.mastheadName || root.setting("mastheadName", "The Internet Print") || "The Internet Print")
@@ -162,6 +166,12 @@ Panel {
       var parsed = JSON.parse(trimmed)
       if (parsed && typeof parsed === "object" && parsed.articles !== undefined) {
         stateData = parsed
+        if (!onboardingChecked && parsed.settings && parsed.settings.onboardingComplete === false) {
+          onboardingChecked = true
+          if (activeOverlay === "") activeOverlay = "onboarding"
+        } else if (parsed.settings && parsed.settings.onboardingComplete === true) {
+          onboardingChecked = true
+        }
         if (selectedBatch > batchCount) selectedBatch = batchCount
         if (previewArticle && previewArticle.id) {
           for (var i = 0; i < articles.length; i++) {
@@ -313,6 +323,33 @@ Panel {
     activeOverlay = "settings"
     if (!opened) controller.show()
     stateFile.reload()
+  }
+
+  function openGuide() {
+    activeOverlay = "onboarding"
+    if (!opened) controller.show()
+    stateFile.reload()
+  }
+
+  function completeOnboarding() {
+    onboardingChecked = true
+    activeOverlay = ""
+    if (!root.onboardingComplete) {
+      saveSettingsPatch({ onboardingComplete: true }, false)
+    }
+  }
+
+  function installShortcutsFromModal() {
+    if (installingShortcuts) return
+    installingShortcuts = true
+    enqueueCli(["install-shortcuts"], function(code, out) {
+      root.installingShortcuts = false
+      if (code === 0) {
+        root.showNotice("Hyprland shortcuts installed — press Alt+P on any article!", "ok")
+      } else {
+        root.showNotice("Could not install shortcuts automatically. Run ./install.sh instead.", "error")
+      }
+    })
   }
 
   function switchPanel(direction) {
@@ -615,6 +652,7 @@ Panel {
         else if (key === "u" || key === "U") root.undoRemove()
         else if (key === "r" || key === "R") { if (root.activeTab === "discover") root.fetchDiscover(root.discoverTopic); else root.refresh() }
         else if (key === ",") root.openSettings()
+        else if (key === "?") root.openGuide()
         else if (key === " " && root.activeTab === "my_print" && root.articles.length > 0) {
           var art = root.articles[Math.min(root.focusedArticleIndex, root.articles.length - 1)]
           if (art) root.toggleSelect(art.id)
@@ -1721,16 +1759,30 @@ Panel {
               onClicked: Qt.openUrlExternally(String(root.stateData.siteUrl || "https://theinternetprint.site"))
             }
 
-            Button {
+            Row {
               anchors.right: parent.right
               anchors.verticalCenter: parent.verticalCenter
-              text: "Settings"
-              foreground: root.dim
-              fontFamily: root.uiFont
-              fontSize: Style.font.caption
-              horizontalPadding: Style.space(4)
-              verticalPadding: Style.space(2)
-              onClicked: root.openSettings()
+              spacing: Style.space(8)
+
+              Button {
+                text: "Keybinds"
+                foreground: root.dim
+                fontFamily: root.uiFont
+                fontSize: Style.font.caption
+                horizontalPadding: Style.space(4)
+                verticalPadding: Style.space(2)
+                onClicked: root.openGuide()
+              }
+
+              Button {
+                text: "Settings"
+                foreground: root.dim
+                fontFamily: root.uiFont
+                fontSize: Style.font.caption
+                horizontalPadding: Style.space(4)
+                verticalPadding: Style.space(2)
+                onClicked: root.openSettings()
+              }
             }
           }
         }
@@ -1766,6 +1818,23 @@ Panel {
         serifFamily: root.serifFamily
         onBackRequested: root.activeOverlay = ""
         onSaveRequested: function(patch) { root.saveSettingsPatch(patch, true) }
+      }
+
+      // First-run Reader's Guide & Keybinds Modal
+      OnboardingModal {
+        visible: root.activeOverlay === "onboarding"
+        anchors.fill: parent
+        foreground: root.foreground
+        background: root.surface
+        accent: root.accent
+        uiFont: root.uiFont
+        mastheadFamily: root.mastheadFamily
+        serifFamily: root.serifFamily
+        shortcutsInstalled: root.shortcutsInstalled
+        installingShortcuts: root.installingShortcuts
+        isFirstRun: !root.onboardingComplete
+        onInstallShortcutsRequested: root.installShortcutsFromModal()
+        onFinishRequested: root.completeOnboarding()
       }
     }
   }

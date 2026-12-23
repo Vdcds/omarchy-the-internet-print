@@ -15,7 +15,7 @@ from pathlib import Path
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(REPO_ROOT / "plugin" / "backend"))
+sys.path.insert(0, str(REPO_ROOT / "backend"))
 import tip_cli  # noqa: E402
 
 
@@ -288,6 +288,28 @@ class TipBackendTests(unittest.TestCase):
         install_text = (REPO_ROOT / "install.sh").read_text()
         self.assertIn('"ALT + P"', install_text)
         self.assertIn("clip-universal --notify", install_text)
+
+    def test_onboarding_default_and_shortcut_installer(self):
+        snap = tip_cli.build_state_snapshot(self.conn)
+        self.assertFalse(snap["settings"]["onboardingComplete"])
+
+        # Test safe shortcut installation into temp XDG_CONFIG_HOME
+        tmp_cfg = Path(self.tmp.name) / "xdg_cfg"
+        hypr_dir = tmp_cfg / "hypr"
+        hypr_dir.mkdir(parents=True)
+        bindings = hypr_dir / "bindings.lua"
+        bindings.write_text('-- user binding\no.bind("SUPER + Q", "Close", hl.dsp.window.close())\n', encoding="utf-8")
+
+        with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(tmp_cfg), "TIP_SKIP_HYPRCTL": "1"}):
+            self.assertFalse(tip_cli.are_shortcuts_installed())
+            res = tip_cli.install_shortcuts_native()
+            self.assertEqual(res["status"], "ok")
+            self.assertIn("ALT + P", res["installed"])
+            self.assertTrue(tip_cli.are_shortcuts_installed())
+            # Existing user binding must remain untouched!
+            content = bindings.read_text(encoding="utf-8")
+            self.assertIn('o.bind("SUPER + Q"', content)
+            self.assertIn('o.bind("ALT + P"', content)
 
 
 if __name__ == "__main__":

@@ -56,6 +56,7 @@ BarWidget {
   function closeForPopoutSwitch() { if (panelLoader.item) panelLoader.item.closeForPopoutSwitch() }
   function togglePanel() { if (panelLoader.item) panelLoader.item.toggle() }
   function openSettings() { if (panelLoader.item) panelLoader.item.openSettings() }
+  function openGuide() { if (panelLoader.item) panelLoader.item.openGuide() }
 
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
@@ -78,6 +79,7 @@ BarWidget {
     function hide(): void { root.close() }
     function toggle(): void { root.togglePanel() }
     function settings(): void { root.openSettings() }
+    function guide(): void { root.openGuide() }
     function refresh(): string { if (panelLoader.item) panelLoader.item.refresh(); return "ok" }
     function addClipboard(): string { if (panelLoader.item) panelLoader.item.addFromClipboard(); return "ok" }
   }

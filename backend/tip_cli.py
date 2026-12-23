@@ -80,6 +80,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "archiveMaxCount": 50,
     "endpoint": DEFAULT_ENDPOINT,
     "privacyAcknowledged": False,
+    "onboardingComplete": False,
 }
 
 
@@ -501,8 +502,110 @@ def build_state_snapshot(conn: sqlite3.Connection) -> dict[str, Any]:
         "lastError": get_meta(conn, "last_error", ""),
         "lastScheduleKey": get_meta(conn, "last_schedule_key", ""),
         "siteUrl": derive_site_url(settings["endpoint"]),
+        "shortcutsInstalled": are_shortcuts_installed(),
     }
     return snapshot
+
+
+def bindings_lua_path() -> Path:
+    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(base) / "hypr" / "bindings.lua"
+
+
+def are_shortcuts_installed() -> bool:
+    p = bindings_lua_path()
+    if not p.exists():
+        return False
+    try:
+        text = p.read_text(encoding="utf-8", errors="replace")
+        return "-- >>> omarchy-the-internet-print >>>" in text and '"ALT + P"' in text
+    except Exception:
+        return False
+
+
+def install_shortcuts_native() -> dict[str, Any]:
+    """Install ~/.local/bin/tip-cli wrapper and register conflict-free Hyprland shortcuts."""
+    bin_dir = Path.home() / ".local" / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    cli_wrapper = bin_dir / "tip-cli"
+    script_path = Path(__file__).resolve()
+    cli_wrapper.write_text(f'#!/usr/bin/env bash\nexec python3 "{script_path}" "$@"\n', encoding="utf-8")
+    os.chmod(cli_wrapper, 0o755)
+
+    bindings_file = bindings_lua_path()
+    if not bindings_file.exists():
+        return {"status": "no_bindings_file", "path": str(bindings_file), "installed": []}
+
+    marker_start = "-- >>> omarchy-the-internet-print >>>"
+    marker_end = "-- <<< omarchy-the-internet-print <<<"
+    lines = bindings_file.read_text(encoding="utf-8").splitlines(keepends=True)
+    cleaned: list[str] = []
+    skip = False
+    for line in lines:
+        if line.strip() == marker_start:
+            skip = True
+            continue
+        if line.strip() == marker_end:
+            skip = False
+            continue
+        if not skip:
+            cleaned.append(line)
+    while len(cleaned) >= 2 and cleaned[-1].strip() == "" and cleaned[-2].strip() == "":
+        cleaned.pop()
+
+    existing_keys = ""
+    if shutil.which("omarchy"):
+        try:
+            existing_keys = subprocess.check_output(
+                ["omarchy", "menu", "keybindings", "--print"],
+                stderr=subprocess.DEVNULL,
+                timeout=4,
+            ).decode("utf-8", errors="replace")
+        except Exception:
+            existing_keys = ""
+
+    desired = [
+        ("ALT + P", r"^ALT \+ P\s", "Add to The Print", f"{cli_wrapper} clip-universal --notify"),
+        ("SUPER + ALT + P", r"^SUPER ALT \+ P\s", "The Internet Print panel", f"omarchy-shell shell toggle {PLUGIN_ID}"),
+        ("SUPER + SHIFT + ALT + P", r"^SUPER SHIFT ALT \+ P\s", "Add clipboard URL to The Print", f"{cli_wrapper} add-clipboard --notify"),
+        ("SUPER + CTRL + ALT + P", r"^SUPER CTRL ALT \+ P\s", "Open latest newspaper", f"{cli_wrapper} open-latest --notify"),
+        ("SUPER + SHIFT + CTRL + P", r"^SUPER SHIFT CTRL \+ P\s", "Generate new newspaper", f"{cli_wrapper} generate --notify"),
+    ]
+
+    block = [marker_start + "\n"]
+    added_combos: list[str] = []
+    skipped_combos: list[str] = []
+    for combo, pattern, label, cmd in desired:
+        # Don't conflict against our own previous lines in existing_keys if they're already ours
+        conflict = False
+        for row in existing_keys.splitlines():
+            if re.search(pattern, row, re.I) and label.lower() not in row.lower():
+                conflict = True
+                break
+        if conflict:
+            skipped_combos.append(combo)
+        else:
+            block.append(f'o.bind("{combo}", "{label}", "{cmd}")\n')
+            added_combos.append(combo)
+    block.append(marker_end + "\n")
+
+    prefix = "".join(cleaned)
+    if prefix and not prefix.endswith("\n"):
+        prefix += "\n"
+    bindings_file.write_text(prefix + "\n" + "".join(block), encoding="utf-8")
+
+    if not os.environ.get("TIP_SKIP_HYPRCTL"):
+        if shutil.which("omarchy"):
+            subprocess.run(["omarchy", "restart", "hyprctl"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        elif shutil.which("hyprctl"):
+            subprocess.run(["hyprctl", "reload"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+    return {
+        "status": "ok",
+        "installed": added_combos,
+        "skipped": skipped_combos,
+        "cliPath": str(cli_wrapper),
+    }
 
 
 def derive_site_url(endpoint: str) -> str:
@@ -1966,6 +2069,7 @@ def main(argv: list[str] | None = None) -> int:
     p_sset.add_argument("--json-stdin", action="store_true")
 
     sub.add_parser("sync-timer")
+    sub.add_parser("install-shortcuts")
 
     args = parser.parse_args(argv)
     conn = open_db()
@@ -2232,6 +2336,12 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.cmd == "sync-timer":
             res = sync_systemd_timer()
+            print(json.dumps(res, ensure_ascii=False))
+            return 0
+
+        if args.cmd == "install-shortcuts":
+            res = install_shortcuts_native()
+            write_state_snapshot(conn)
             print(json.dumps(res, ensure_ascii=False))
             return 0
 

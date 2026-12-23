@@ -40,7 +40,10 @@ fi
 echo "==> Installing plugin to $PLUGIN_DEST"
 mkdir -p "$PLUGIN_DEST"
 rm -rf "$PLUGIN_DEST/assets" "$PLUGIN_DEST/backend"
-cp -a "$REPO_DIR/plugin/." "$PLUGIN_DEST/"
+cp "$REPO_DIR/manifest.json" "$PLUGIN_DEST/"
+cp "$REPO_DIR"/*.qml "$PLUGIN_DEST/"
+cp -a "$REPO_DIR/assets" "$PLUGIN_DEST/"
+cp -a "$REPO_DIR/backend" "$PLUGIN_DEST/"
 chmod +x "$PLUGIN_DEST/backend/tip_cli.py"
 
 if command -v omarchy >/dev/null 2>&1; then
