@@ -15,6 +15,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -23,12 +24,15 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 APP_SLUG = "the-internet-print"
 PLUGIN_ID = "vedant.the-internet-print"
 MAX_URLS_PER_EDITION = 10
+MAX_MCP_BYTES = 4 * 1024 * 1024
+GENERATION_TIMEOUT = 75
 DEFAULT_ENDPOINT = "https://theinternetprint.site/api/mcp"
 DEFAULT_SITE_URL = "https://theinternetprint.site"
 USER_AGENT = "Omarchy-TheInternetPrint/1.0 (+https://theinternetprint.site)"
@@ -629,9 +633,67 @@ def write_state_snapshot(conn: sqlite3.Connection) -> dict[str, Any]:
 
 class McpError(Exception):
     def __init__(self, message: str, code: str = "mcp_error", retry_after: int = 0):
-        super().__init__(message)
+        super().__init__(message[:500])
         self.code = code
         self.retry_after = retry_after
+
+
+class NoMcpRedirects(urllib.request.HTTPRedirectHandler):
+    # urllib's default redirect handler drains the entire response before following.
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+@contextmanager
+def request_deadline(seconds: float):
+    # Each CLI runs one request on its main thread. A socket timeout alone
+    # restarts on every read, so also bound DNS, headers and the entire body.
+    def expired(signum, frame):
+        raise TimeoutError("MCP deadline exceeded")
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, seconds)
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def read_mcp_response(req: urllib.request.Request, timeout: float) -> str:
+    opener = urllib.request.build_opener(NoMcpRedirects())
+    try:
+        with request_deadline(timeout), opener.open(req, timeout=timeout) as resp:
+            length = resp.headers.get("Content-Length")
+            if length is not None and int(length) > MAX_MCP_BYTES:
+                raise McpError("MCP response too large.", code="response_too_large")
+            data = resp.read(MAX_MCP_BYTES + 1)
+            if len(data) > MAX_MCP_BYTES:
+                raise McpError("MCP response too large.", code="response_too_large")
+            return data.decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        # Never consume arbitrary error pages or echo them into desktop notifications.
+        exc.close()
+        if exc.code == 429:
+            try:
+                retry_after = max(0, int(exc.headers.get("Retry-After", "60")))
+            except (ValueError, TypeError):
+                retry_after = 60
+            raise McpError(
+                f"Rate limited by The Internet Print (HTTP 429). Retry in {retry_after}s.",
+                code="rate_limit", retry_after=retry_after,
+            ) from exc
+        raise McpError(f"HTTP {exc.code} from MCP endpoint.", code=f"http_{exc.code}") from exc
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, TimeoutError):
+            raise McpError("Request to The Internet Print timed out.", code="timeout") from exc
+        raise McpError(f"Network error contacting The Internet Print: {exc.reason}", code="network_error") from exc
+    except TimeoutError as exc:
+        raise McpError("Request to The Internet Print timed out.", code="timeout") from exc
+    except McpError:
+        raise
+    except Exception as exc:
+        raise McpError(f"Unexpected MCP transport error: {exc}", code="transport_error") from exc
 
 
 def mcp_request(
@@ -659,33 +721,7 @@ def mcp_request(
         },
         method="POST",
     )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            status = resp.getcode()
-            text = resp.read().decode("utf-8", errors="replace")
-    except urllib.error.HTTPError as exc:
-        err_body = ""
-        try:
-            err_body = exc.read().decode("utf-8", errors="replace")[:300]
-        except Exception:
-            pass
-        if exc.code == 429:
-            retry_after = int(exc.headers.get("Retry-After", "60") or "60") if exc.headers else 60
-            raise McpError(
-                f"Rate limited by The Internet Print (HTTP 429). Retry in {retry_after}s.",
-                code="rate_limit",
-                retry_after=retry_after,
-            )
-        raise McpError(f"HTTP {exc.code} from MCP endpoint: {err_body or exc.reason}", code=f"http_{exc.code}")
-    except urllib.error.URLError as exc:
-        raise McpError(f"Network error contacting The Internet Print: {exc.reason}", code="network_error")
-    except TimeoutError:
-        raise McpError("Request to The Internet Print timed out.", code="timeout")
-    except Exception as exc:
-        raise McpError(f"Unexpected MCP transport error: {exc}", code="transport_error")
-
-    if status < 200 or status >= 300:
-        raise McpError(f"Unexpected HTTP status {status}", code=f"http_{status}")
+    text = read_mcp_response(req, timeout)
 
     # Support both plain JSON and SSE wrapped JSON-RPC responses
     parsed: dict[str, Any] | None = None
@@ -1332,6 +1368,7 @@ def fetch_discover(conn: sqlite3.Connection, topic: str = "All", subreddits: lis
     try:
         data = mcp_call_tool("get_front_page", args, timeout=25)
         stories = data.get("stories") if isinstance(data.get("stories"), list) else []
+        stories = [story for story in stories[:args["limit"]] if isinstance(story, dict)]
         payload = {
             "topic": args["topic"],
             "subreddits": clean_subs,
@@ -1551,7 +1588,13 @@ def generate_newspaper(
         mcp_args["maxStories"] = min(MAX_URLS_PER_EDITION, mcp_args["maxStories"])
 
     try:
-        result = mcp_call_tool("build_newspaper", mcp_args, timeout=75)
+        result = mcp_call_tool("build_newspaper", mcp_args, timeout=GENERATION_TIMEOUT)
+        returned_stories = result.get("stories", [])
+        if (not isinstance(returned_stories, list) or len(returned_stories) > MAX_URLS_PER_EDITION
+                or not all(isinstance(story, dict) for story in returned_stories)):
+            raise McpError("Invalid story list in edition.", code="invalid_response")
+        story_count = int(result.get("storyCount") or len(returned_stories))
+        estimated_pages = int(result.get("estimatedPages") or 0)
     except Exception as exc:
         # NEVER discard or archive user articles on failure!
         set_meta(conn, "last_error", str(exc))
@@ -1567,9 +1610,6 @@ def generate_newspaper(
         write_state_snapshot(conn)
         return {"status": "error", "error": err}
 
-    returned_stories = result.get("stories") if isinstance(result.get("stories"), list) else []
-    story_count = int(result.get("storyCount") or len(returned_stories))
-    estimated_pages = int(result.get("estimatedPages") or 0)
     generated_at = now_iso()
 
     # Verify which submitted articles actually made it into the generated edition!

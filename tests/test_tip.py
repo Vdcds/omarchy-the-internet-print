@@ -10,6 +10,7 @@ import socketserver
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -36,7 +37,10 @@ class MockMcpServer:
                 for k, v in (headers or {}).items():
                     self.send_header(k, v)
                 self.end_headers()
-                self.wfile.write(json.dumps(payload).encode("utf-8"))
+                if callable(payload):
+                    payload(self.wfile)
+                else:
+                    self.wfile.write(json.dumps(payload).encode("utf-8"))
 
             def log_message(self, *args):
                 pass
@@ -127,7 +131,7 @@ class TipBackendTests(unittest.TestCase):
         self.assertEqual(res["addedCount"], 2)
 
     def test_save_paths_are_offline_until_explicit_preview(self):
-        with mock.patch("urllib.request.urlopen") as network, mock.patch("subprocess.Popen") as child, \
+        with mock.patch("urllib.request.OpenerDirector.open") as network, mock.patch("subprocess.Popen") as child, \
              mock.patch.object(tip_cli, "read_clipboard", return_value="https://example.com/clipboard"), \
              mock.patch.object(tip_cli, "get_active_hypr_window", return_value={"class": "zen"}), \
              mock.patch.object(tip_cli, "capture_browser_url_hyprland", return_value="https://example.com/tab"), \
@@ -244,6 +248,41 @@ class TipBackendTests(unittest.TestCase):
             dup = tip_cli.generate_newspaper(self.conn, mode="scheduled", schedule_key="2026-12-24")
             self.assertEqual(dup["status"], "already_generated")
             self.assertEqual(len(srv.requests), 1)
+
+    def test_mcp_body_limits_and_errors(self):
+        tip_cli.add_article(self.conn, url="https://example.com/kept")
+        cases = [(200, {"Content-Length": "100000000"}, "too large"),
+                 (200, {}, "too large"), (503, {}, "HTTP 503"),
+                 (302, {"Location": "/other"}, "HTTP 302"),
+                 (429, {"Retry-After": "invalid"}, "429")]
+        for status, headers, expected in cases:
+            with self.subTest(status=status, headers=headers), mock.patch.object(tip_cli, "MAX_MCP_BYTES", 256), \
+                 MockMcpServer(lambda _: (status, headers, {"error": "secret" * 1000})) as srv:
+                tip_cli.save_settings({"endpoint": srv.url})
+                res = tip_cli.generate_newspaper(self.conn, archive_included=True)
+                self.assertIn(expected, res["error"])
+                self.assertNotIn("secret", res["error"])
+                self.assertEqual(len(srv.requests), 1)
+                self.assertEqual(tip_cli.build_state_snapshot(self.conn)["totalCount"], 1)
+
+    def test_trickling_response_has_wall_clock_deadline(self):
+        def trickle(stream):
+            try:
+                for _ in range(50):
+                    stream.write(b" ")
+                    time.sleep(0.04)
+            except ConnectionError:
+                pass
+
+        tip_cli.add_article(self.conn, url="https://example.com/slow")
+        with MockMcpServer(lambda _: (200, {}, trickle)) as srv, \
+             mock.patch.object(tip_cli, "GENERATION_TIMEOUT", 0.3):
+            tip_cli.save_settings({"endpoint": srv.url})
+            start = time.monotonic()
+            res = tip_cli.generate_newspaper(self.conn, archive_included=True)
+            self.assertLess(time.monotonic() - start, 1.5)
+            self.assertIn("timed out", res["error"])
+            self.assertEqual(tip_cli.build_state_snapshot(self.conn)["totalCount"], 1)
 
     def test_error_handling_preserves_articles(self):
         tip_cli.add_article(self.conn, url="https://keep.example/1", title="Must Survive")

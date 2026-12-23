@@ -240,9 +240,21 @@ Panel {
     }
   }
 
+  Timer {
+    id: generationWatchdog
+    interval: 90000  // Allow cleanup after the 75-second MCP deadline.
+    onTriggered: {
+      if (genProc.running) {
+        genProc.timedOut = true
+        genProc.signal(9)
+      }
+    }
+  }
+
   // Dedicated process for newspaper generation (never blocks local collection edits)
   Process {
     id: genProc
+    property bool timedOut: false
     property string outBuf: ""
     stdout: StdioCollector {
       waitForEnd: true
@@ -253,8 +265,14 @@ Panel {
       onStreamFinished: if (text.trim() !== "") console.warn("tip-cli generate:", text.trim())
     }
     onExited: function(exitCode) {
+      generationWatchdog.stop()
       root.generating = false
       stateFile.reload()
+      if (genProc.timedOut) {
+        genProc.outBuf = ""
+        root.showNotice("Generation timed out. Check Archive before retrying.", "error")
+        return
+      }
       try {
         var res = JSON.parse(String(genProc.outBuf || "{}"))
         if (res.status === "ok" && res.edition) {
@@ -446,6 +464,8 @@ Panel {
     generating = true
     var args = ["python3", root.backendScript, "generate", "--mode", mode, "--batch", String(selectedBatch)]
     genProc.command = args
+    genProc.timedOut = false
+    generationWatchdog.restart()
     genProc.running = true
   }
 
