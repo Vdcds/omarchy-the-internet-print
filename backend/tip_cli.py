@@ -762,26 +762,6 @@ def mcp_tools_list(endpoint: str | None = None) -> list[dict[str, Any]]:
 # ----------------------------------------------------------- Article Actions
 
 
-def fetch_lightweight_meta(url: str, timeout: int = 8) -> dict[str, Any]:
-    """Quick fallback HTML title/description fetch when MCP import is offline or skipped."""
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        chunk = resp.read(120000).decode("utf-8", errors="replace")
-    title = ""
-    og = re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']', chunk, re.I)
-    if og:
-        title = html.unescape(og.group(1)).strip()
-    if not title:
-        t = re.search(r"<title[^>]*>(.*?)</title>", chunk, re.I | re.S)
-        if t:
-            title = html.unescape(re.sub(r"\s+", " ", t.group(1))).strip()
-    desc = ""
-    md = re.search(r'<meta[^>]+name=["\']description["\'][^>]+content=["\']([^"\']+)["\']', chunk, re.I)
-    if md:
-        desc = html.unescape(md.group(1)).strip()
-    return {"title": title[:260], "summary": desc[:260]}
-
-
 def add_article(
     conn: sqlite3.Connection,
     *,
@@ -797,7 +777,6 @@ def add_article(
     selection_text: str = "",
     kind: str = "article",
     extraction_status: str = "extracted",
-    fetch_if_missing: bool = False,
 ) -> dict[str, Any]:
     url = str(url or "").strip()
     selection_text = str(selection_text or "").strip()
@@ -853,28 +832,8 @@ def add_article(
             "article": row_to_article(row),
         }
 
-    # Optional hydration if adding raw URL (e.g., clipboard or paste)
-    if fetch_if_missing and is_valid_http_url(url) and (not title or not body):
-        try:
-            imported = mcp_call_tool("import_article", {"url": url}, timeout=15)
-            title = title or str(imported.get("title") or "")
-            source = source or str(imported.get("source") or "")
-            author = author or str(imported.get("author") or "")
-            summary = summary or str(imported.get("summary") or "")
-            body = body or str(imported.get("body") or "")
-            word_count = word_count or int(imported.get("words") or 0)
-            extraction_status = "extracted"
-        except Exception:
-            try:
-                meta = fetch_lightweight_meta(url, timeout=6)
-                title = title or meta.get("title") or ""
-                summary = summary or meta.get("summary") or ""
-                if not body:
-                    extraction_status = "pending"
-            except Exception:
-                if not body:
-                    extraction_status = "pending"
-
+    if not (body or selection_text) and extraction_status == "extracted":
+        extraction_status = "pending"
     source = (source or source_from_url(url))[:80]
     if not title:
         if selection_text:
@@ -1132,7 +1091,7 @@ def extract_urls_from_text(text: str) -> list[str]:
     return cleaned
 
 
-def add_urls_bulk(conn: sqlite3.Connection, text: str, fetch_meta: bool = True) -> dict[str, Any]:
+def add_urls_bulk(conn: sqlite3.Connection, text: str) -> dict[str, Any]:
     urls = extract_urls_from_text(text)
     if not urls:
         return {"status": "empty", "added": [], "duplicates": [], "errors": ["No valid http/https URLs found."]}
@@ -1141,7 +1100,7 @@ def add_urls_bulk(conn: sqlite3.Connection, text: str, fetch_meta: bool = True) 
     errors = []
     for u in urls:
         try:
-            res = add_article(conn, url=u, kind="link", extraction_status="pending", fetch_if_missing=fetch_meta)
+            res = add_article(conn, url=u, kind="link", extraction_status="pending")
             if res["status"] == "added":
                 added.append(res["article"])
             else:
@@ -1314,23 +1273,7 @@ def capture_browser_url_hyprland(win: dict[str, Any]) -> str:
     return urls[0] if urls else ""
 
 
-def spawn_background_hydrate(article_id: int) -> None:
-    """Hydrate full article text/reading time in a detached subprocess so Alt+P feels instant."""
-    if os.environ.get("TIP_NO_BG_HYDRATE"):
-        return
-    try:
-        subprocess.Popen(
-            [sys.executable, str(Path(__file__).resolve()), "hydrate", str(article_id)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-            env=os.environ.copy(),
-        )
-    except Exception:
-        pass
-
-
-def clip_universal(conn: sqlite3.Connection, *, hydrate_bg: bool = True) -> dict[str, Any]:
+def clip_universal(conn: sqlite3.Connection) -> dict[str, Any]:
     """
     Universal Omarchy Alt+P capture:
     1. If a browser window is focused, grab its active tab URL & title natively via Hyprland.
@@ -1372,76 +1315,9 @@ def clip_universal(conn: sqlite3.Connection, *, hydrate_bg: bool = True) -> dict
         title=fallback_title,
         kind="article" if captured_from == "browser" else "link",
         extraction_status="pending",
-        fetch_if_missing=False,
     )
     res["capturedFrom"] = captured_from
-    if res["status"] == "added" and hydrate_bg:
-        spawn_background_hydrate(res["article"]["id"])
     return res
-
-
-def hydrate_article(conn: sqlite3.Connection, article_id: int) -> dict[str, Any]:
-    """Silently enrich a pending article with full text/metadata via MCP import_article or HTML fallback."""
-    row = conn.execute("SELECT * FROM articles WHERE id = ?", (article_id,)).fetchone()
-    if not row:
-        return {"status": "not_found"}
-    url = row["url"]
-    if not is_valid_http_url(url):
-        return {"status": "skipped"}
-    try:
-        imported = mcp_call_tool("import_article", {"url": url}, timeout=20)
-        body = str(imported.get("body") or "")
-        wc = int(imported.get("words") or 0) or len(re.findall(r"\S+", body))
-        rt = estimate_reading_time(wc, body)
-        conn.execute(
-            """
-            UPDATE articles
-            SET title = COALESCE(NULLIF(?, ''), title),
-                source = COALESCE(NULLIF(?, ''), source),
-                author = COALESCE(NULLIF(?, ''), author),
-                summary = COALESCE(NULLIF(?, ''), summary),
-                body = ?,
-                word_count = ?,
-                reading_time_min = ?,
-                extraction_status = 'extracted',
-                updated_at = ?
-            WHERE id = ?
-            """,
-            (
-                str(imported.get("title") or ""),
-                str(imported.get("source") or ""),
-                str(imported.get("author") or ""),
-                str(imported.get("summary") or ""),
-                body[:40000],
-                wc,
-                rt,
-                now_iso(),
-                article_id,
-            ),
-        )
-        conn.commit()
-        write_state_snapshot(conn)
-        return {"status": "ok", "id": article_id}
-    except Exception:
-        try:
-            meta = fetch_lightweight_meta(url, timeout=6)
-            if meta.get("title") or meta.get("summary"):
-                conn.execute(
-                    """
-                    UPDATE articles
-                    SET title = COALESCE(NULLIF(?, ''), title),
-                        summary = COALESCE(NULLIF(?, ''), summary),
-                        updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (meta.get("title", ""), meta.get("summary", ""), now_iso(), article_id),
-                )
-                conn.commit()
-                write_state_snapshot(conn)
-                return {"status": "meta_only", "id": article_id}
-        except Exception:
-            pass
-        return {"status": "pending", "id": article_id}
 
 
 # ----------------------------------------------------------- Discover
@@ -1698,11 +1574,10 @@ def generate_newspaper(
 
     # Verify which submitted articles actually made it into the generated edition!
     returned_canons = {canonical_url(str(s.get("url") or "")) for s in returned_stories}
-    returned_titles = {str(s.get("title") or "").strip().lower() for s in returned_stories}
     included_article_ids: list[int] = []
     failed_articles: list[dict[str, Any]] = []
     for art in batch_articles:
-        if art["canonicalUrl"] in returned_canons or art["title"].strip().lower() in returned_titles:
+        if art["canonicalUrl"] in returned_canons:
             included_article_ids.append(art["id"])
         else:
             failed_articles.append({"id": art["id"], "url": art["url"], "title": art["title"]})
@@ -1991,7 +1866,6 @@ def main(argv: list[str] | None = None) -> int:
     p_add.add_argument("--selection", default="")
     p_add.add_argument("--kind", default="article")
     p_add.add_argument("--extraction-status", default="extracted")
-    p_add.add_argument("--fetch-if-missing", action="store_true")
     p_add.add_argument("--json-stdin", action="store_true")
     p_add.add_argument("--notify", action="store_true")
 
@@ -2007,9 +1881,6 @@ def main(argv: list[str] | None = None) -> int:
     p_univ = sub.add_parser("clip-universal")
     p_univ.add_argument("--no-hydrate", action="store_true")
     p_univ.add_argument("--notify", action="store_true")
-
-    p_hyd = sub.add_parser("hydrate")
-    p_hyd.add_argument("id", type=int)
 
     p_chk = sub.add_parser("check-url")
     p_chk.add_argument("url")
@@ -2031,7 +1902,7 @@ def main(argv: list[str] | None = None) -> int:
     p_re.add_argument("id", type=int)
     p_re.add_argument("direction", choices=["up", "down", "top", "bottom"])
 
-    p_retry = sub.add_parser("retry-import")
+    p_retry = sub.add_parser("retry-import", help="Send this article URL to the configured MCP service for a preview")
     p_retry.add_argument("id", type=int)
 
     p_disc = sub.add_parser("discover")
@@ -2116,7 +1987,6 @@ def main(argv: list[str] | None = None) -> int:
                 selection_text=payload.get("selectionText", "") or payload.get("selection_text", ""),
                 kind=payload.get("kind", "article"),
                 extraction_status=payload.get("extractionStatus", "") or payload.get("extraction_status", "extracted"),
-                fetch_if_missing=args.fetch_if_missing,
             )
             if args.notify:
                 if res["status"] == "added":
@@ -2128,7 +1998,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.cmd == "add-urls":
             raw = args.text if args.text else sys.stdin.read()
-            res = add_urls_bulk(conn, raw, fetch_meta=not args.no_fetch)
+            res = add_urls_bulk(conn, raw)
             if args.notify:
                 if res.get("addedCount", 0) > 0:
                     first = res["added"][0]
@@ -2143,7 +2013,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.cmd == "add-clipboard":
             clip = read_clipboard()
-            res = add_urls_bulk(conn, clip, fetch_meta=not args.no_fetch)
+            res = add_urls_bulk(conn, clip)
             if args.notify:
                 if res.get("addedCount", 0) > 0:
                     first = res["added"][0]
@@ -2161,7 +2031,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.cmd == "clip-universal":
-            res = clip_universal(conn, hydrate_bg=not args.no_hydrate)
+            res = clip_universal(conn)
             if args.notify:
                 cli = self_cli_command()
                 if res.get("status") == "added":
@@ -2182,11 +2052,6 @@ def main(argv: list[str] | None = None) -> int:
                         "The Internet Print",
                         "Open an article in your browser (or copy/select a URL) and press Alt+P.",
                     )
-            print(json.dumps(res, ensure_ascii=False))
-            return 0
-
-        if args.cmd == "hydrate":
-            res = hydrate_article(conn, args.id)
             print(json.dumps(res, ensure_ascii=False))
             return 0
 

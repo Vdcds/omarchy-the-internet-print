@@ -472,7 +472,7 @@ Item {
           font.family: root.uiFont
           font.pixelSize: Style.font.caption
           lineHeight: 1.4
-          text: "Privacy: Articles stay local in SQLite until you generate a newspaper (or enable scheduled delivery), which sends selected public URLs to The Internet Print and returns a shareable edition link."
+          text: "Saves stay local. Fetch preview sends one URL to the configured service. Manual and scheduled editions send selected URLs and return a shareable link."
         }
 
         Item { width: 1; height: Style.space(10) }

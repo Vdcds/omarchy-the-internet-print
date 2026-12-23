@@ -1226,7 +1226,7 @@ Panel {
 
           Text {
             width: parent.width
-            text: "Selected URLs are sent to The Internet Print only when you generate an edition."
+            text: "Generation sends selected URLs to your configured service."
             textFormat: Text.PlainText
             wrapMode: Text.WordWrap
             horizontalAlignment: Text.AlignHCenter

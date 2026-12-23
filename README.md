@@ -37,7 +37,7 @@ All dependencies ship standard on Omarchy 4.5 / 4.6+:
 - **Universal Native `Alt + P` Capture (Zero Browser Extensions)**:
   - Works in **any browser** on Omarchy (Chromium, Chrome, Brave, Edge, Firefox, Zen, Vivaldi, LibreWolf, etc.) — grabs the active tab URL & title natively via Hyprland while preserving your existing clipboard.
   - Works **outside browsers too** — captures any highlighted URL (Wayland primary selection) or copied URL (clipboard).
-  - Instant feedback: writes immediately to SQLite (updating your bar count in milliseconds), shows a native Omarchy notification with **Undo**, and hydrates full readable text + reading time in the background.
+  - Instant feedback: writes immediately to SQLite (updating your bar count in milliseconds), shows a native Omarchy notification with **Undo**, and keeps the browser title when available. Reading time defaults to a three-minute estimate until text is available.
 - **First-Run Reader's Guide & Keybinds Modal**: Automatically greets new installers with all keybinds and one-click shortcut setup (reopen anytime via **Keybinds** or `?`).
 - **Native Omarchy Bar Widget**: Crisp monochrome newspaper icon adapting to Omarchy's bar ink color, optional article count, subtle accent dot when a new edition is ready, left-click panel toggle, and right-click preferences.
 - **Broadsheet Panel**: Classic blackletter masthead (`Chomsky`), editorial serif headlines (`Source Serif 4`), hairline rules, instant Omarchy theme adaptation, full keyboard navigation, reorder/remove/undo, multi-URL paste, and inline article preview.
@@ -64,7 +64,8 @@ Registered safely inside a delimited block in `~/.config/hypr/bindings.lua` only
 
 - **Local-first**: Collected articles, extracted text, and edition archives live in `~/.local/share/the-internet-print/collection.db`.
 - **Zero passive tracking**: Nothing runs in your browser and nothing monitors browsing history. URLs are only read at the exact moment you press `Alt + P` or paste a link.
-- **Explicit generation**: Selected public URLs are sent to `https://theinternetprint.site/api/mcp` only when you generate an edition (or enable Automatic Morning Delivery), returning a shareable broadsheet link.
+- Saving a tab, pasting links, and opening a saved item in the panel make no network requests. **Fetch preview** (CLI `retry-import ID`) sends that one URL to your configured MCP service to retrieve readable text.
+- Manual and scheduled generation send selected URLs and edition preferences to that service (default `https://theinternetprint.site/api/mcp`) and return a shareable edition link. Saved excerpts stay local. Discover sends topic requests without your collection.
 
 ## Removal
 

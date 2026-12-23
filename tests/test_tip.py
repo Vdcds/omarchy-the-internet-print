@@ -59,6 +59,9 @@ class TipBackendTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         base = Path(self.tmp.name)
+        self.enterContext(mock.patch.dict(os.environ, {
+            "HOME": str(base), "XDG_CONFIG_HOME": str(base / ".config"), "TIP_SKIP_HYPRCTL": "1"
+        }))
         os.environ["TIP_DATA_DIR"] = str(base / "data")
         os.environ["TIP_CONFIG_DIR"] = str(base / "config")
         os.environ["TIP_CACHE_DIR"] = str(base / "cache")
@@ -120,8 +123,35 @@ class TipBackendTests(unittest.TestCase):
         text = "Check https://a.example/one, also https://b.example/two?utm_medium=email and https://a.example/one!"
         urls = tip_cli.extract_urls_from_text(text)
         self.assertEqual(len(urls), 2)
-        res = tip_cli.add_urls_bulk(self.conn, text, fetch_meta=False)
+        res = tip_cli.add_urls_bulk(self.conn, text)
         self.assertEqual(res["addedCount"], 2)
+
+    def test_save_paths_are_offline_until_explicit_preview(self):
+        with mock.patch("urllib.request.urlopen") as network, mock.patch("subprocess.Popen") as child, \
+             mock.patch.object(tip_cli, "read_clipboard", return_value="https://example.com/clipboard"), \
+             mock.patch.object(tip_cli, "get_active_hypr_window", return_value={"class": "zen"}), \
+             mock.patch.object(tip_cli, "capture_browser_url_hyprland", return_value="https://example.com/tab"), \
+             mock.patch("builtins.print"):
+            for args in (["add", "--url", "https://example.com/single"], ["add-clipboard"],
+                         ["add-urls", "--text", "https://example.com/a https://example.com/b"], ["clip-universal"]):
+                self.assertEqual(tip_cli.main(args), 0)
+            articles = tip_cli.build_state_snapshot(self.conn)["articles"]
+            self.assertEqual(len(articles), 5)
+            network.assert_not_called()
+            child.assert_not_called()
+        with mock.patch.object(tip_cli, "mcp_call_tool", return_value={"body": "Sample text"}) as call:
+            preview = tip_cli.retry_import(self.conn, articles[0]["id"])
+            self.assertEqual(preview["article"]["body"], "Sample text")
+            call.assert_called_once_with("import_article", {"url": articles[0]["url"]}, timeout=25)
+
+    def test_same_title_does_not_archive_an_unverified_url(self):
+        tip_cli.add_urls_bulk(self.conn, "https://example.com/a https://example.com/b")
+        first = tip_cli.build_state_snapshot(self.conn)["articles"][0]
+        result = {"editionUrl": "https://example.com/edition", "stories": [first]}
+        with mock.patch.object(tip_cli, "mcp_call_tool", return_value=result):
+            tip_cli.generate_newspaper(self.conn, archive_included=True)
+        remaining = tip_cli.build_state_snapshot(self.conn)["articles"]
+        self.assertEqual([a["url"] for a in remaining], ["https://example.com/b"])
 
     def test_my_print_batching_and_partial_import_verification(self):
         # Add 12 articles -> 2 batches (10 + 2); mock server drops article #2 to verify it is NOT archived!
@@ -262,25 +292,25 @@ class TipBackendTests(unittest.TestCase):
         # 1. Active browser window captures URL + cleaned title directly
         with mock.patch.object(tip_cli, "get_active_hypr_window", return_value={"class": "zen", "address": "0x1", "title": "The Need to Read — Zen Browser"}), \
              mock.patch.object(tip_cli, "capture_browser_url_hyprland", return_value="https://paulgraham.com/read.html"):
-            res = tip_cli.clip_universal(self.conn, hydrate_bg=False)
+            res = tip_cli.clip_universal(self.conn)
             self.assertEqual(res["status"], "added")
             self.assertEqual(res["capturedFrom"], "browser")
             self.assertEqual(res["article"]["title"], "The Need to Read")
 
             # Pressing Alt+P again on same page prevents duplicates
-            dup = tip_cli.clip_universal(self.conn, hydrate_bg=False)
+            dup = tip_cli.clip_universal(self.conn)
             self.assertEqual(dup["status"], "duplicate")
 
         # 2. Non-browser window falls back to Wayland primary selection, then clipboard
         with mock.patch.object(tip_cli, "get_active_hypr_window", return_value={"class": "Alacritty", "address": "0x2", "title": "Terminal"}), \
              mock.patch.object(tip_cli, "read_clipboard", side_effect=lambda primary=False: "https://sqlite.org/about.html" if primary else ""):
-            res = tip_cli.clip_universal(self.conn, hydrate_bg=False)
+            res = tip_cli.clip_universal(self.conn)
             self.assertEqual(res["status"], "added")
             self.assertEqual(res["capturedFrom"], "selection")
 
         with mock.patch.object(tip_cli, "get_active_hypr_window", return_value={"class": "Alacritty", "address": "0x2", "title": "Terminal"}), \
              mock.patch.object(tip_cli, "read_clipboard", side_effect=lambda primary=False: "" if primary else "https://en.wikipedia.org/wiki/Broadsheet"):
-            res = tip_cli.clip_universal(self.conn, hydrate_bg=False)
+            res = tip_cli.clip_universal(self.conn)
             self.assertEqual(res["status"], "added")
             self.assertEqual(res["capturedFrom"], "clipboard")
 

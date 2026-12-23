@@ -29,7 +29,7 @@ Item {
     if (article.kind === "selection" && article.selectionText) return article.selectionText
     if (article.body && article.body.trim() !== "") return article.body
     if (article.summary && article.summary.trim() !== "") return article.summary
-    return "No locally extracted body text yet. Use \"Retry server import\" to fetch clean newspaper text, or open the original article."
+    return "Saved locally. Open the original article or request a preview."
   }
 
   Column {
@@ -62,7 +62,7 @@ Item {
 
         Button {
           visible: !!root.article && String(root.article.url || "").indexOf("http") === 0
-          text: root.retrying ? "Importing…" : "Retry import"
+          text: root.retrying ? "Importing…" : "Fetch preview"
           enabled: !root.retrying
           foreground: root.foreground
           fontFamily: root.uiFont
@@ -88,9 +88,21 @@ Item {
 
     Rectangle { width: parent.width; height: 1; color: root.ruleColor }
 
+    Text {
+      id: disclosure
+      visible: !!root.article && String(root.article.url || "").indexOf("http") === 0
+      width: parent.width
+      text: "Fetch preview sends this URL to your configured MCP service."
+      textFormat: Text.PlainText
+      wrapMode: Text.WordWrap
+      color: root.dim
+      font.family: root.uiFont
+      font.pixelSize: Style.font.caption
+    }
+
     Flickable {
       width: parent.width
-      height: Math.max(Style.space(220), parent.height - Style.space(48))
+      height: Math.max(Style.space(220), parent.height - y)
       contentWidth: width
       contentHeight: previewCol.implicitHeight
       clip: true
@@ -160,7 +172,7 @@ Item {
               if (root.article.extractionStatus === "paywalled") {
                 return "Paywall or subscriber gate detected. Access restrictions are respected and never bypassed."
               }
-              return "Server import did not complete on the last try. Your URL is preserved — retry import or open in browser."
+              return "Server import did not complete on the last try. Your URL is preserved — try again or open in browser."
             }
           }
         }
