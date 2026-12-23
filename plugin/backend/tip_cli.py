@@ -1055,15 +1055,290 @@ def add_urls_bulk(conn: sqlite3.Connection, text: str, fetch_meta: bool = True) 
     }
 
 
-def read_clipboard() -> str:
-    for cmd in (["wl-paste", "-n"], ["xclip", "-o", "-selection", "clipboard"]):
+def read_clipboard(primary: bool = False) -> str:
+    cmds = (
+        [["wl-paste", "-p", "-n"], ["xclip", "-o", "-selection", "primary"]]
+        if primary
+        else [["wl-paste", "-n"], ["xclip", "-o", "-selection", "clipboard"]]
+    )
+    for cmd in cmds:
         if shutil.which(cmd[0]):
             try:
-                out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=3)
+                out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=2)
                 return out.decode("utf-8", errors="replace").strip()
             except Exception:
                 continue
     return ""
+
+
+def write_clipboard(text: str) -> None:
+    if shutil.which("wl-copy"):
+        try:
+            subprocess.run(
+                ["wl-copy"],
+                input=text.encode("utf-8"),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+                check=False,
+            )
+            return
+        except Exception:
+            pass
+    if shutil.which("xclip"):
+        try:
+            subprocess.run(
+                ["xclip", "-i", "-selection", "clipboard"],
+                input=text.encode("utf-8"),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+                check=False,
+            )
+        except Exception:
+            pass
+
+
+def clear_clipboard() -> None:
+    if shutil.which("wl-copy"):
+        try:
+            subprocess.run(["wl-copy", "--clear"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2, check=False)
+        except Exception:
+            pass
+
+
+BROWSER_CLASS_PATTERNS = (
+    "chromium",
+    "chrome",
+    "brave",
+    "edge",
+    "firefox",
+    "zen",
+    "vivaldi",
+    "librewolf",
+    "floorp",
+    "waterfox",
+    "opera",
+    "helium",
+    "epiphany",
+    "qutebrowser",
+    "thorium",
+    "ungoogled",
+)
+
+BROWSER_TITLE_SUFFIX_RE = re.compile(
+    r"\s+[-—–|]\s+(?:"
+    r"Chromium|Google Chrome|Brave|Microsoft\s*Edge|Mozilla Firefox|Firefox|"
+    r"Zen Browser|Zen|Vivaldi|LibreWolf|Floorp|Waterfox|Opera|Helium|"
+    r"qutebrowser|Thorium"
+    r")(?:\s*\([^)]*\))?\s*$",
+    re.I,
+)
+
+
+def get_active_hypr_window() -> dict[str, Any]:
+    if not shutil.which("hyprctl"):
+        return {}
+    try:
+        raw = subprocess.check_output(["hyprctl", "activewindow", "-j"], stderr=subprocess.DEVNULL, timeout=2)
+        data = json.loads(raw.decode("utf-8", errors="replace") or "{}")
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def is_browser_window(win: dict[str, Any]) -> bool:
+    cls = f"{win.get('class', '')} {win.get('initialClass', '')}".lower()
+    if not cls.strip():
+        return False
+    return any(pat in cls for pat in BROWSER_CLASS_PATTERNS)
+
+
+def clean_browser_title(raw_title: str) -> str:
+    title = str(raw_title or "").strip()
+    if not title:
+        return ""
+    cleaned = BROWSER_TITLE_SUFFIX_RE.sub("", title).strip()
+    return cleaned or title
+
+
+def capture_browser_url_hyprland(win: dict[str, Any]) -> str:
+    """Grab the active browser tab URL natively via Hyprland sendshortcut without clobbering the user's clipboard."""
+    addr = str(win.get("address") or "").strip()
+    if not addr or not shutil.which("hyprctl") or not shutil.which("wl-paste") or not shutil.which("wl-copy"):
+        return ""
+
+    # Snapshot previous clipboard (preserve text or detect non-text so we don't clobber images/files)
+    had_text_clip = False
+    prev_clip = ""
+    try:
+        types = subprocess.check_output(["wl-paste", "--list-types"], stderr=subprocess.DEVNULL, timeout=1).decode("utf-8", errors="replace")
+        if any(t.startswith("text/") or t in ("UTF8_STRING", "STRING") for t in types.splitlines()):
+            prev_clip = read_clipboard(primary=False)
+            had_text_clip = True
+    except Exception:
+        prev_clip = read_clipboard(primary=False)
+        had_text_clip = bool(prev_clip)
+
+    sentinel = f"__TIP_CLIP_{os.getpid()}_{int(time.time() * 1000)}__"
+    target = f"address:{addr}"
+    grabbed = ""
+    try:
+        write_clipboard(sentinel)
+        # Brief settle so physical Alt+P release doesn't interfere
+        time.sleep(0.06)
+        subprocess.run(["hyprctl", "dispatch", "sendshortcut", f"CTRL, L, {target}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2, check=False)
+        time.sleep(0.09)
+        subprocess.run(["hyprctl", "dispatch", "sendshortcut", f"CTRL, C, {target}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2, check=False)
+
+        # Wait up to 0.36s for the browser to publish the URL to Wayland clipboard
+        for _ in range(9):
+            time.sleep(0.04)
+            cur = read_clipboard(primary=False)
+            if cur and cur != sentinel:
+                grabbed = cur
+                break
+
+        # Unfocus address bar so reading position/shortcuts stay clean
+        subprocess.run(["hyprctl", "dispatch", "sendshortcut", f", Escape, {target}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2, check=False)
+    finally:
+        if had_text_clip:
+            write_clipboard(prev_clip)
+        else:
+            clear_clipboard()
+
+    urls = extract_urls_from_text(grabbed)
+    return urls[0] if urls else ""
+
+
+def spawn_background_hydrate(article_id: int) -> None:
+    """Hydrate full article text/reading time in a detached subprocess so Alt+P feels instant."""
+    if os.environ.get("TIP_NO_BG_HYDRATE"):
+        return
+    try:
+        subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "hydrate", str(article_id)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            env=os.environ.copy(),
+        )
+    except Exception:
+        pass
+
+
+def clip_universal(conn: sqlite3.Connection, *, hydrate_bg: bool = True) -> dict[str, Any]:
+    """
+    Universal Omarchy Alt+P capture:
+    1. If a browser window is focused, grab its active tab URL & title natively via Hyprland.
+    2. Otherwise (or if tab has no public URL), check Wayland primary selection, then clipboard.
+    """
+    win = get_active_hypr_window()
+    url = ""
+    fallback_title = ""
+    captured_from = ""
+
+    if is_browser_window(win):
+        url = capture_browser_url_hyprland(win)
+        if url:
+            fallback_title = clean_browser_title(str(win.get("title") or ""))
+            captured_from = "browser"
+
+    if not url:
+        sel_urls = extract_urls_from_text(read_clipboard(primary=True))
+        if sel_urls:
+            url = sel_urls[0]
+            captured_from = "selection"
+
+    if not url:
+        clip_urls = extract_urls_from_text(read_clipboard(primary=False))
+        if clip_urls:
+            url = clip_urls[0]
+            captured_from = "clipboard"
+
+    if not url:
+        return {
+            "status": "empty",
+            "capturedFrom": "none",
+            "error": "No public article URL found in active browser tab, selection, or clipboard.",
+        }
+
+    res = add_article(
+        conn,
+        url=url,
+        title=fallback_title,
+        kind="article" if captured_from == "browser" else "link",
+        extraction_status="pending",
+        fetch_if_missing=False,
+    )
+    res["capturedFrom"] = captured_from
+    if res["status"] == "added" and hydrate_bg:
+        spawn_background_hydrate(res["article"]["id"])
+    return res
+
+
+def hydrate_article(conn: sqlite3.Connection, article_id: int) -> dict[str, Any]:
+    """Silently enrich a pending article with full text/metadata via MCP import_article or HTML fallback."""
+    row = conn.execute("SELECT * FROM articles WHERE id = ?", (article_id,)).fetchone()
+    if not row:
+        return {"status": "not_found"}
+    url = row["url"]
+    if not is_valid_http_url(url):
+        return {"status": "skipped"}
+    try:
+        imported = mcp_call_tool("import_article", {"url": url}, timeout=20)
+        body = str(imported.get("body") or "")
+        wc = int(imported.get("words") or 0) or len(re.findall(r"\S+", body))
+        rt = estimate_reading_time(wc, body)
+        conn.execute(
+            """
+            UPDATE articles
+            SET title = COALESCE(NULLIF(?, ''), title),
+                source = COALESCE(NULLIF(?, ''), source),
+                author = COALESCE(NULLIF(?, ''), author),
+                summary = COALESCE(NULLIF(?, ''), summary),
+                body = ?,
+                word_count = ?,
+                reading_time_min = ?,
+                extraction_status = 'extracted',
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                str(imported.get("title") or ""),
+                str(imported.get("source") or ""),
+                str(imported.get("author") or ""),
+                str(imported.get("summary") or ""),
+                body[:40000],
+                wc,
+                rt,
+                now_iso(),
+                article_id,
+            ),
+        )
+        conn.commit()
+        write_state_snapshot(conn)
+        return {"status": "ok", "id": article_id}
+    except Exception:
+        try:
+            meta = fetch_lightweight_meta(url, timeout=6)
+            if meta.get("title") or meta.get("summary"):
+                conn.execute(
+                    """
+                    UPDATE articles
+                    SET title = COALESCE(NULLIF(?, ''), title),
+                        summary = COALESCE(NULLIF(?, ''), summary),
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (meta.get("title", ""), meta.get("summary", ""), now_iso(), article_id),
+                )
+                conn.commit()
+                write_state_snapshot(conn)
+                return {"status": "meta_only", "id": article_id}
+        except Exception:
+            pass
+        return {"status": "pending", "id": article_id}
 
 
 # ----------------------------------------------------------- Discover
@@ -1626,6 +1901,13 @@ def main(argv: list[str] | None = None) -> int:
     p_clip.add_argument("--no-fetch", action="store_true")
     p_clip.add_argument("--notify", action="store_true")
 
+    p_univ = sub.add_parser("clip-universal")
+    p_univ.add_argument("--no-hydrate", action="store_true")
+    p_univ.add_argument("--notify", action="store_true")
+
+    p_hyd = sub.add_parser("hydrate")
+    p_hyd.add_argument("id", type=int)
+
     p_chk = sub.add_parser("check-url")
     p_chk.add_argument("url")
 
@@ -1633,7 +1915,8 @@ def main(argv: list[str] | None = None) -> int:
     p_rm.add_argument("id", type=int)
 
     sub.add_parser("undo-remove")
-    sub.add_parser("undo-add")
+    p_uadd = sub.add_parser("undo-add")
+    p_uadd.add_argument("--notify", action="store_true")
 
     p_sel = sub.add_parser("toggle-select")
     p_sel.add_argument("id", type=int)
@@ -1773,6 +2056,36 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(res, ensure_ascii=False))
             return 0
 
+        if args.cmd == "clip-universal":
+            res = clip_universal(conn, hydrate_bg=not args.no_hydrate)
+            if args.notify:
+                cli = self_cli_command()
+                if res.get("status") == "added":
+                    art = res["article"]
+                    send_notification(
+                        "Added to The Print",
+                        f"{art['title']}\n{art['source']}",
+                        actions=[
+                            ("Undo", [cli, "undo-add", "--notify"]),
+                            ("Open panel", ["omarchy-shell", "shell", "open", PLUGIN_ID]),
+                        ],
+                    )
+                elif res.get("status") == "duplicate":
+                    art = res["article"]
+                    send_notification("Already in The Print", art["title"])
+                else:
+                    send_notification(
+                        "The Internet Print",
+                        "Open an article in your browser (or copy/select a URL) and press Alt+P.",
+                    )
+            print(json.dumps(res, ensure_ascii=False))
+            return 0
+
+        if args.cmd == "hydrate":
+            res = hydrate_article(conn, args.id)
+            print(json.dumps(res, ensure_ascii=False))
+            return 0
+
         if args.cmd == "check-url":
             canon = canonical_url(args.url)
             row = conn.execute(
@@ -1794,6 +2107,8 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.cmd == "undo-add":
             res = undo_add(conn)
+            if args.notify and res.get("status") == "undone":
+                send_notification("Removed from The Print", res.get("title", "Last article removed."))
             print(json.dumps(res, ensure_ascii=False))
             return 0
 

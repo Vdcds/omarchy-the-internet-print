@@ -7,7 +7,7 @@ import qs.Commons as Commons
 import qs.Ui
 
 // The Internet Print — Native Omarchy broadsheet popup panel.
-// Watches state.json written atomically by tip_cli.py / tip_native_host.py
+// Watches state.json written atomically by tip_cli.py
 // via inotify (FileView) for instant zero-polling synchronization.
 Panel {
   id: root
@@ -873,7 +873,7 @@ Panel {
               Text {
                 width: parent.width
                 horizontalAlignment: Text.AlignHCenter
-                text: "Add an article while browsing."
+                text: "Press Alt+P on any article while browsing."
                 textFormat: Text.PlainText
                 color: root.dim
                 font.family: root.uiFont

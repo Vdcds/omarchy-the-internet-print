@@ -4,8 +4,6 @@ set -euo pipefail
 PLUGIN_ID="vedant.the-internet-print"
 PLUGIN_DEST="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/plugins/$PLUGIN_ID"
 BIN_DIR="$HOME/.local/bin"
-LIB_DIR="$HOME/.local/lib/the-internet-print"
-HOST_NAME="site.theinternetprint.omarchy"
 BINDINGS_LUA="${XDG_CONFIG_HOME:-$HOME/.config}/hypr/bindings.lua"
 PURGE=0
 
@@ -42,16 +40,8 @@ if command -v systemctl >/dev/null 2>&1; then
   systemctl --user daemon-reload 2>/dev/null || true
 fi
 
-# 3. Remove CLI, native host, and browser native messaging manifests
+# 3. Remove CLI
 rm -f "$BIN_DIR/tip-cli"
-rm -rf "$LIB_DIR"
-rm -f \
-  "$HOME/.config/chromium/NativeMessagingHosts/$HOST_NAME.json" \
-  "$HOME/.config/google-chrome/NativeMessagingHosts/$HOST_NAME.json" \
-  "$HOME/.config/BraveSoftware/Brave-Browser/NativeMessagingHosts/$HOST_NAME.json" \
-  "$HOME/.config/microsoft-edge/NativeMessagingHosts/$HOST_NAME.json" \
-  "$HOME/.mozilla/native-messaging-hosts/$HOST_NAME.json" \
-  "$HOME/.config/zen/native-messaging-hosts/$HOST_NAME.json"
 
 # 4. Cleanly remove only our managed shortcut block from ~/.config/hypr/bindings.lua
 if [[ -f "$BINDINGS_LUA" ]] && grep -qF -- "-- >>> omarchy-the-internet-print >>>" "$BINDINGS_LUA"; then
@@ -71,7 +61,6 @@ for line in lines:
         continue
     if not skip:
         out.append(line)
-# Trim trailing duplicate blank lines left behind
 while len(out) >= 2 and out[-1].strip() == "" and out[-2].strip() == "":
     out.pop()
 p.write_text("".join(out), encoding="utf-8")

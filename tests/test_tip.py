@@ -3,19 +3,16 @@
 
 from __future__ import annotations
 
-import base64
-import hashlib
 import http.server
 import json
 import os
 import socketserver
-import struct
-import subprocess
 import sys
 import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "plugin" / "backend"))
@@ -251,75 +248,46 @@ class TipBackendTests(unittest.TestCase):
         self.assertEqual(res["status"], "error")
         self.assertEqual(tip_cli.build_state_snapshot(self.conn)["totalCount"], 1)
 
-    def test_native_messaging_stdio_bridge(self):
-        host_script = str(REPO_ROOT / "native-host" / "tip_native_host.py")
+    def test_universal_alt_p_browser_and_fallback_capture(self):
+        # Browser class recognition & title suffix cleanup
+        self.assertTrue(tip_cli.is_browser_window({"class": "chromium", "initialClass": "chromium"}))
+        self.assertTrue(tip_cli.is_browser_window({"class": "zen", "initialClass": "zen"}))
+        self.assertTrue(tip_cli.is_browser_window({"class": "firefox", "initialClass": "firefox"}))
+        self.assertFalse(tip_cli.is_browser_window({"class": "Alacritty", "initialClass": "Alacritty"}))
 
-        def rpc(payload: dict) -> dict:
-            raw = json.dumps(payload).encode("utf-8")
-            frame = struct.pack("=I", len(raw)) + raw
-            proc = subprocess.run(
-                [sys.executable, host_script],
-                input=frame,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                env=os.environ.copy(),
-                check=True,
-            )
-            out = proc.stdout
-            self.assertGreaterEqual(len(out), 4)
-            n = struct.unpack("=I", out[:4])[0]
-            return json.loads(out[4 : 4 + n].decode("utf-8"))
+        self.assertEqual(tip_cli.clean_browser_title("Why SQLite Is Everywhere - Chromium"), "Why SQLite Is Everywhere")
+        self.assertEqual(tip_cli.clean_browser_title("Inside the New Space Race — Zen Browser"), "Inside the New Space Race")
+        self.assertEqual(tip_cli.clean_browser_title("Broadsheet — Mozilla Firefox"), "Broadsheet")
 
-        ping = rpc({"action": "ping"})
-        self.assertTrue(ping["ok"])
-        self.assertEqual(ping["totalCount"], 0)
+        # 1. Active browser window captures URL + cleaned title directly
+        with mock.patch.object(tip_cli, "get_active_hypr_window", return_value={"class": "zen", "address": "0x1", "title": "The Need to Read — Zen Browser"}), \
+             mock.patch.object(tip_cli, "capture_browser_url_hyprland", return_value="https://paulgraham.com/read.html"):
+            res = tip_cli.clip_universal(self.conn, hydrate_bg=False)
+            self.assertEqual(res["status"], "added")
+            self.assertEqual(res["capturedFrom"], "browser")
+            self.assertEqual(res["article"]["title"], "The Need to Read")
 
-        added = rpc({
-            "action": "add",
-            "article": {
-                "url": "https://sqlite.org/about.html",
-                "title": "About SQLite",
-                "source": "sqlite.org",
-                "body": "SQLite is a C-language library " * 80,
-                "readingTimeMin": 4,
-            },
-        })
-        self.assertTrue(added["ok"])
-        self.assertEqual(added["status"], "added")
-        self.assertEqual(added["totalCount"], 1)
+            # Pressing Alt+P again on same page prevents duplicates
+            dup = tip_cli.clip_universal(self.conn, hydrate_bg=False)
+            self.assertEqual(dup["status"], "duplicate")
 
-        # Verify state.json was atomically updated for the Omarchy widget
-        snap = json.loads(tip_cli.state_path().read_text(encoding="utf-8"))
-        self.assertEqual(snap["totalCount"], 1)
-        self.assertEqual(snap["articles"][0]["title"], "About SQLite")
+        # 2. Non-browser window falls back to Wayland primary selection, then clipboard
+        with mock.patch.object(tip_cli, "get_active_hypr_window", return_value={"class": "Alacritty", "address": "0x2", "title": "Terminal"}), \
+             mock.patch.object(tip_cli, "read_clipboard", side_effect=lambda primary=False: "https://sqlite.org/about.html" if primary else ""):
+            res = tip_cli.clip_universal(self.conn, hydrate_bg=False)
+            self.assertEqual(res["status"], "added")
+            self.assertEqual(res["capturedFrom"], "selection")
 
-        # Duplicate check via native host
-        dup = rpc({"action": "add", "article": {"url": "https://www.sqlite.org/about.html?utm_source=x", "title": "About SQLite"}})
-        self.assertEqual(dup["status"], "duplicate")
-        self.assertEqual(dup["totalCount"], 1)
+        with mock.patch.object(tip_cli, "get_active_hypr_window", return_value={"class": "Alacritty", "address": "0x2", "title": "Terminal"}), \
+             mock.patch.object(tip_cli, "read_clipboard", side_effect=lambda primary=False: "" if primary else "https://en.wikipedia.org/wiki/Broadsheet"):
+            res = tip_cli.clip_universal(self.conn, hydrate_bg=False)
+            self.assertEqual(res["status"], "added")
+            self.assertEqual(res["capturedFrom"], "clipboard")
 
-        # Undo via native host
-        undone = rpc({"action": "undo_add"})
-        self.assertEqual(undone["status"], "undone")
-        self.assertEqual(undone["totalCount"], 0)
-
-    def test_extension_manifests_and_deterministic_id(self):
-        cr = json.loads((REPO_ROOT / "browser-extension" / "chromium" / "manifest.json").read_text())
-        ff = json.loads((REPO_ROOT / "browser-extension" / "firefox" / "manifest.json").read_text())
-
-        # Must be ONE-CLICK: no default_popup!
-        self.assertNotIn("default_popup", cr["action"])
-        self.assertNotIn("default_popup", ff["action"])
-        self.assertIn("nativeMessaging", cr["permissions"])
-        self.assertIn("nativeMessaging", ff["permissions"])
-        self.assertEqual(ff["browser_specific_settings"]["gecko"]["id"], "the-internet-print@omarchy.local")
-
-        # Verify deterministic Chromium extension ID matches install.sh
-        der = base64.b64decode(cr["key"])
-        digest = hashlib.sha256(der).digest()[:16]
-        derived_id = "".join(chr(ord("a") + (b >> 4)) + chr(ord("a") + (b & 0xF)) for b in digest)
+        # 3. Verify install.sh registers universal ALT + P binding
         install_text = (REPO_ROOT / "install.sh").read_text()
-        self.assertIn(f'CHROMIUM_EXT_ID="{derived_id}"', install_text)
+        self.assertIn('"ALT + P"', install_text)
+        self.assertIn("clip-universal --notify", install_text)
 
 
 if __name__ == "__main__":

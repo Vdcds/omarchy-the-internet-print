@@ -5,7 +5,7 @@
   "version": "1.0.0",
   "author": "Vedant",
   "license": "MIT",
-  "description": "Bookmark the internet. Print it tomorrow. Collect articles in one click and generate a personalized broadsheet newspaper right from your Omarchy bar.",
+  "description": "Bookmark the internet. Print it tomorrow. Press Alt+P anywhere on Omarchy to collect articles and generate a personalized broadsheet newspaper right from your bar.",
   "kinds": [
     "bar-widget"
   ],

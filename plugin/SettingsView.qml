@@ -461,7 +461,7 @@ Item {
           font.family: root.uiFont
           font.pixelSize: Style.font.caption
           lineHeight: 1.45
-          text: "Super+Alt+P  Open panel\nSuper+Shift+Alt+P  Add URL from clipboard\nSuper+Ctrl+Alt+P  Open latest newspaper\nSuper+Shift+Ctrl+P  Generate new edition\nConfigurable in ~/.config/hypr/bindings.lua"
+          text: "Alt+P  Add current article (any browser, selection, or clipboard)\nSuper+Alt+P  Open panel\nSuper+Shift+Alt+P  Add URL from clipboard\nSuper+Ctrl+Alt+P  Open latest newspaper\nSuper+Shift+Ctrl+P  Generate new edition\nConfigurable in ~/.config/hypr/bindings.lua"
         }
 
         Text {
